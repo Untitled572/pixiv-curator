@@ -35,6 +35,7 @@ type SelectionRequest struct {
 type SelectedPage struct {
 	IllustID           int64  `json:"illust_id,string"`
 	ArtistID           int64  `json:"artist_id,string"`
+	ArtistName         string `json:"artist_name,omitempty"`
 	PageIndex          int    `json:"page_index"`
 	Width              int    `json:"width"`
 	Height             int    `json:"height"`

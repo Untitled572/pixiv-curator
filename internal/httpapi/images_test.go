@@ -169,6 +169,22 @@ func TestImagesRoutesPreserveIdentityAndEnforceEligibility(t *testing.T) {
 	if selected["illust_id"] != fmt.Sprint(illustID) || selected["artist_id"] != fmt.Sprint(artistID) {
 		t.Fatalf("random response IDs should be strings: %#v", selected)
 	}
+	if _, exists := selected["artist_name"]; exists {
+		t.Fatalf("random response included an empty artist name: %#v", selected)
+	}
+	const artistName = "画師の名前"
+	if err := store.UpsertArtist(ctx, domain.Artist{ID: artistID, Name: artistName}, "manual", "uid"); err != nil {
+		t.Fatal(err)
+	}
+	randomNamed := httptest.NewRecorder()
+	mux.ServeHTTP(randomNamed, httptest.NewRequest(http.MethodGet, "/random?format=json", nil))
+	var named map[string]any
+	if err := json.Unmarshal(randomNamed.Body.Bytes(), &named); err != nil {
+		t.Fatal(err)
+	}
+	if randomNamed.Code != http.StatusOK || named["artist_name"] != artistName || named["artist_id"] != fmt.Sprint(artistID) {
+		t.Fatalf("random response did not include the local artist name: status=%d body=%#v", randomNamed.Code, named)
+	}
 	if randomRec.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("random Cache-Control=%q", randomRec.Header().Get("Cache-Control"))
 	}

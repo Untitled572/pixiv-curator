@@ -84,6 +84,11 @@ func (s *Store) Select(ctx context.Context, req domain.SelectionRequest) (domain
 		return domain.SelectedPage{}, domain.ErrNoMatch
 	}
 
+	if err = tx.QueryRowContext(ctx, `SELECT name FROM artists WHERE id=?`, selected.page.ArtistID).Scan(&selected.page.ArtistName); err != nil {
+		return domain.SelectedPage{}, err
+	}
+	selected.page.ArtistName = strings.TrimSpace(selected.page.ArtistName)
+
 	now := time.Now().UnixMilli()
 	selected.page.SelectionID = selectionID
 	selected.page.Repeated = repeated

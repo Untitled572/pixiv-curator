@@ -28,7 +28,7 @@ SQLite 单进程运行，迁移按 001–013 顺序事务应用；006 增加 `ac
 
 ## 选图与图片网络
 
-GET /random 默认 JSON，包含固定作品身份、url 与 original_url。url 默认指向配置的 PUBLIC_BASE_URL + /i/{illust_id}/{page_index}?format=image，由 Curator 带 Pixiv Referer 转发，消费方无需处理防盗链；original_url 始终保留已校验的 Pixiv 原图地址。format=image 直接流式输出本次选中的原图，format=redirect 返回 302 到相同的本服务固定页端点。JSON/302 不访问 CDN，不代表图片可用；固定页重新检查当前全局偏好、屏蔽及排除条件，不会重新随机。
+GET /random 默认 JSON，包含固定作品身份、url 与 original_url。本地目录有昵称时同时返回字符串 `artist_name`，昵称为空则省略。url 默认指向配置的 PUBLIC_BASE_URL + /i/{illust_id}/{page_index}?format=image，由 Curator 带 Pixiv Referer 转发，消费方无需处理防盗链；original_url 始终保留已校验的 Pixiv 原图地址。format=image 直接流式输出本次选中的原图，format=redirect 返回 302 到相同的本服务固定页端点。JSON/302 不访问 CDN，不代表图片可用；固定页重新检查当前全局偏好、屏蔽及排除条件，不会重新随机。
 
 /i/{illust_id}/{page_index} 默认 JSON，也支持 format=json/image/redirect。delivery=original 显式保留旧 JSON/302 原图模式；默认或 delivery=proxy 使用本服务地址。delivery=original 与 format=image 互斥。管理预览不接受 delivery 参数。
 
