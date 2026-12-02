@@ -60,7 +60,7 @@ UPDATE artworks SET retained_page_indices=limits.page_indices FROM limits WHERE 
 	if err != nil {
 		return 0, 0, err
 	}
-	if _, err = deleteExcludedArtistPages(ctx, tx, id, false); err != nil {
+	if _, err = deleteExcludedArtistPages(ctx, tx, id, ""); err != nil {
 		return 0, 0, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -70,8 +70,7 @@ UPDATE artworks SET retained_page_indices=limits.page_indices FROM limits WHERE 
 	return total, target, nil
 }
 
-// RemoveLibraryArtistLastPages prunes the stored final page of each visible
-// two- or three-page illustration for the current review card.
+// RemoveLibraryArtistLastPages prunes original final pages within the review reason's scope.
 func (s *Store) RemoveLibraryArtistLastPages(ctx context.Context, id, round int64) (int64, error) {
 	if id <= 0 || round <= 0 {
 		return 0, domain.ErrInvalid
@@ -82,31 +81,37 @@ func (s *Store) RemoveLibraryArtistLastPages(ctx context.Context, id, round int6
 	}
 	defer tx.Rollback()
 
-	var eligible bool
-	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
- SELECT 1 FROM library_cleanup_batch b JOIN artists a ON a.id=b.artist_id
+	var reason string
+	err = tx.QueryRowContext(ctx, `SELECT b.audit_reason
+ FROM library_cleanup_batch b JOIN artists a ON a.id=b.artist_id
  JOIN library_cleanup_state state ON state.id=1 AND state.initialized=1 AND state.round=?
- WHERE b.artist_id=? AND b.kept=0 AND b.audit_reason=?
+ WHERE b.artist_id=? AND b.kept=0 AND b.audit_reason IN (?,?)
  AND a.review_status='approved' AND a.collection_enabled=1
- AND NOT EXISTS(SELECT 1 FROM jobs WHERE dedupe_key=? AND state IN ('pending','running','retry_wait','paused_auth'))
-)`, round, id, cleanupShortWorkReason, fmt.Sprintf("artist-restore:%d", id)).Scan(&eligible)
+ AND NOT EXISTS(SELECT 1 FROM jobs WHERE dedupe_key=? AND state IN ('pending','running','retry_wait','paused_auth'))`,
+		round, id, cleanupShortWorkReason, cleanupPageRatioReason, fmt.Sprintf("artist-restore:%d", id)).Scan(&reason)
+	if err == sql.ErrNoRows {
+		return 0, domain.ErrConflict
+	}
 	if err != nil {
 		return 0, err
 	}
-	if !eligible {
-		return 0, domain.ErrConflict
+
+	scope := `w.visible=1 AND w.kind='illust' AND w.page_count>=2
+ AND EXISTS(SELECT 1 FROM image_pages other WHERE other.illust_id=w.id AND other.page_index<>w.page_count-1)`
+	if reason == cleanupShortWorkReason {
+		scope += " AND w.page_count<=3"
 	}
 
 	_, err = tx.ExecContext(ctx, `UPDATE artworks AS w SET retained_page_indices=(
  SELECT json_group_array(p.page_index ORDER BY p.page_index)
  FROM image_pages p WHERE p.illust_id=w.id AND p.page_index<>w.page_count-1
 )
-WHERE w.artist_id=? AND w.visible=1 AND w.kind='illust' AND w.page_count IN(2,3)
+WHERE w.artist_id=? AND `+scope+`
 AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=w.id AND p.page_index=w.page_count-1)`, id)
 	if err != nil {
 		return 0, err
 	}
-	removed, err := deleteExcludedArtistPages(ctx, tx, id, true)
+	removed, err := deleteExcludedArtistPages(ctx, tx, id, scope)
 	if err != nil {
 		return 0, err
 	}
@@ -121,19 +126,22 @@ AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=w.id AND p.page_index=w
 
 // History rows reference the exact page. Leave independent feedback and work
 // metadata in the catalog while removing references that need the old page.
-func deleteExcludedArtistPages(ctx context.Context, tx *sql.Tx, artistID int64, onlyLast bool) (int64, error) {
+func deleteExcludedArtistPages(ctx context.Context, tx *sql.Tx, artistID int64, lastPageScope string) (int64, error) {
+	if lastPageScope != "" {
+		lastPageScope = " AND p.page_index=w.page_count-1 AND " + lastPageScope
+	}
 	pruned := `(illust_id,page_index) IN (
  SELECT p.illust_id,p.page_index FROM artworks w JOIN image_pages p ON p.illust_id=w.id
  WHERE w.artist_id=? AND w.kind<>'manga' AND w.retained_page_indices IS NOT NULL
- AND (?=0 OR (w.visible=1 AND w.kind='illust' AND w.page_count IN(2,3) AND p.page_index=w.page_count-1))
+ ` + lastPageScope + `
  AND p.page_index NOT IN (SELECT value FROM json_each(w.retained_page_indices))
 )`
 	for _, table := range []string{"selection_history", "distribution_history"} {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE `+pruned, artistID, onlyLast); err != nil {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE `+pruned, artistID); err != nil {
 			return 0, err
 		}
 	}
-	res, err := tx.ExecContext(ctx, `DELETE FROM image_pages WHERE `+pruned, artistID, onlyLast)
+	res, err := tx.ExecContext(ctx, `DELETE FROM image_pages WHERE `+pruned, artistID)
 	if err != nil {
 		return 0, err
 	}

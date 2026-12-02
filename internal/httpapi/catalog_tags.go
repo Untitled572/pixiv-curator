@@ -148,6 +148,25 @@ func RegisterLibrary(mux *http.ServeMux, store libraryTagStore, auth *Auth) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"items": items, "next_cursor": next})
 	})
+	protect("GET /admin/api/stats/overview", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery != "" {
+			apiError(w, domain.ErrInvalid)
+			return
+		}
+		reader, ok := store.(interface {
+			CatalogOverview(context.Context) (domain.CatalogOverview, error)
+		})
+		if !ok {
+			apiError(w, domain.ErrNotFound)
+			return
+		}
+		overview, err := reader.CatalogOverview(r.Context())
+		if err != nil {
+			apiError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, overview)
+	})
 	protect("GET /admin/api/stats", func(w http.ResponseWriter, r *http.Request) {
 		q, parseErr := url.ParseQuery(r.URL.RawQuery)
 		if parseErr != nil || len(q) != 0 {

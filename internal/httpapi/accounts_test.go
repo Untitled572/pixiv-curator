@@ -70,7 +70,7 @@ func accountsRequest(h http.Handler, method, path, body string, bearer bool) *ht
 
 func TestAccountsAPIAuthenticationSecretsAndIdentityGuards(t *testing.T) {
 	h, _ := accountsAPI(t)
-	for _, tc := range []struct{ method, path, body string }{{http.MethodGet, "/admin/api/accounts", ""}, {http.MethodPost, "/admin/api/accounts", `{"name":"A","refresh_token":"api-one"}`}, {http.MethodPut, "/admin/api/accounts/example", `{"name":"A"}`}, {http.MethodDelete, "/admin/api/accounts/example", ""}} {
+	for _, tc := range []struct{ method, path, body string }{{http.MethodGet, "/admin/api/accounts", ""}, {http.MethodGet, "/admin/api/account-choices", ""}, {http.MethodPost, "/admin/api/accounts", `{"name":"A","refresh_token":"api-one"}`}, {http.MethodPut, "/admin/api/accounts/example", `{"name":"A"}`}, {http.MethodDelete, "/admin/api/accounts/example", ""}} {
 		if rec := accountsRequest(h, tc.method, tc.path, tc.body, false); rec.Code != http.StatusUnauthorized {
 			t.Errorf("unauthenticated %s %s status=%d", tc.method, tc.path, rec.Code)
 		}
@@ -107,6 +107,19 @@ func TestAccountsAPIAuthenticationSecretsAndIdentityGuards(t *testing.T) {
 	if strings.Contains(rec.Body.String(), "api-one") || strings.Contains(rec.Body.String(), "api-two") || strings.Contains(rec.Body.String(), "token_file") {
 		t.Fatalf("account list disclosed credential data: %s", rec.Body.String())
 	}
+	rec = accountsRequest(h, http.MethodGet, "/admin/api/account-choices", "", true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("choices status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var choices struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &choices); err != nil {
+		t.Fatal(err)
+	}
+	if len(choices.Items) != 1 || len(choices.Items[0]) != 2 || choices.Items[0]["id"] != created.ID || choices.Items[0]["name"] != "First" {
+		t.Fatalf("choices=%s", rec.Body.String())
+	}
 	rec = accountsRequest(h, http.MethodDelete, "/admin/api/accounts/"+created.ID, "", true)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("delete status=%d body=%s", rec.Code, rec.Body.String())
@@ -115,6 +128,11 @@ func TestAccountsAPIAuthenticationSecretsAndIdentityGuards(t *testing.T) {
 	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), created.ID) {
 		t.Fatalf("deleted account remains listed: %d %s", rec.Code, rec.Body.String())
 	}
+	rec = accountsRequest(h, http.MethodGet, "/admin/api/account-choices", "", true)
+	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"items":[]}` {
+		t.Fatalf("deleted choice remains listed: %d %s", rec.Code, rec.Body.String())
+	}
+
 }
 
 func TestAccountsCookieWritesRequireOriginAndCSRF(t *testing.T) {

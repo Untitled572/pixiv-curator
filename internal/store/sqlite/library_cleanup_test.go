@@ -333,7 +333,7 @@ func TestLibraryCleanupPageRatioPreviewsLatestWorkWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, items, _, err := s.LibraryCleanupReview(ctx)
+	round, items, _, err := s.LibraryCleanupReview(ctx)
 	if err != nil || len(items) != 2 {
 		t.Fatalf("items=%+v err=%v", items, err)
 	}
@@ -352,5 +352,27 @@ func TestLibraryCleanupPageRatioPreviewsLatestWorkWindow(t *testing.T) {
 			t.Fatalf("expected a distinct last-page preview: %+v", sample)
 		}
 		seen[sample.IllustID] = true
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM image_pages WHERE illust_id=100 AND page_index<92`); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 1, round); err != nil || removed != 3 {
+		t.Fatalf("four-page works should lose only their last page, removed=%d err=%v", removed, err)
+	}
+	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 1, round); err != nil || removed != 0 {
+		t.Fatalf("retry removed=%d err=%v", removed, err)
+	}
+	var sparse int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM image_pages WHERE illust_id=100 AND page_index=92`).Scan(&sparse); err != nil || sparse != 1 {
+		t.Fatalf("sole remaining page must be retained, count=%d err=%v", sparse, err)
+	}
+	_, refreshed, _, err := s.LibraryCleanupReview(ctx)
+	if err != nil || !reflect.DeepEqual(first.SampleIllustIDs, refreshed[0].SampleIllustIDs) {
+		t.Fatalf("previews changed works after removal: %+v err=%v", refreshed, err)
+	}
+	for _, sample := range refreshed[0].Samples[:3] {
+		if sample.PageIndex != 2 {
+			t.Fatalf("preview did not move to the last retained page: %+v", sample)
+		}
 	}
 }

@@ -1,5 +1,12 @@
 package domain
 
+type CatalogOverview struct {
+	Accounts          int64 `json:"accounts"`
+	LibraryArtists    int64 `json:"library_artists"`
+	BlockedArtists    int64 `json:"blocked_artists"`
+	CollectingArtists int64 `json:"collecting_artists"`
+}
+
 // CatalogStats reports local catalog row counts. Image pages count stored
 // pagination rows and do not imply that an image is eligible for selection.
 type CatalogStats struct {

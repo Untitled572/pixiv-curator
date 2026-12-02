@@ -19,6 +19,7 @@ import (
 
 type Repository interface {
 	Accounts(context.Context) ([]domain.Account, error)
+	AccountChoices(context.Context) ([]domain.AccountChoice, error)
 	SaveAccount(context.Context, domain.Account) error
 	DeleteAccount(context.Context, string) error
 	SyncAccount(context.Context, string) (string, error)
@@ -72,6 +73,9 @@ func Open(ctx context.Context, s Repository, dir, legacy string, oauth pixiv.OAu
 		m.order = append(m.order, a.ID)
 	}
 	return m, nil
+}
+func (m *Manager) Choices(ctx context.Context) ([]domain.AccountChoice, error) {
+	return m.store.AccountChoices(ctx)
 }
 func (m *Manager) List(ctx context.Context) ([]domain.Account, error) {
 	m.mu.RLock()

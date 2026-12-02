@@ -10,6 +10,22 @@ import (
 	"github.com/Untitled572/pixiv-curator/internal/domain"
 )
 
+func (s *Store) AccountChoices(ctx context.Context) ([]domain.AccountChoice, error) {
+	rows, err := s.adminReadDB.QueryContext(ctx, `SELECT id,name FROM accounts WHERE deleted=0 ORDER BY is_default DESC,created_at,id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := []domain.AccountChoice{}
+	for rows.Next() {
+		var a domain.AccountChoice
+		if err := rows.Scan(&a.ID, &a.Name); err != nil {
+			return nil, err
+		}
+		result = append(result, a)
+	}
+	return result, rows.Err()
+}
 func (s *Store) Accounts(ctx context.Context) ([]domain.Account, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT a.id,a.name,a.pixiv_id,a.token_file,
  COALESCE((SELECT state FROM jobs WHERE kind='sync_following' AND json_extract(payload_json,'$.account_id')=a.id ORDER BY created_at DESC,rowid DESC LIMIT 1),'pending'),

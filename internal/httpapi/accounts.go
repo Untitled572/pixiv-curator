@@ -8,6 +8,14 @@ import (
 )
 
 func RegisterAccounts(mux *http.ServeMux, s *accounts.Manager, auth *Auth) {
+	mux.Handle("GET /admin/api/account-choices", auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		a, err := s.Choices(r.Context())
+		if err != nil {
+			apiError(w, err)
+			return
+		}
+		writeJSON(w, 200, map[string]any{"items": a})
+	})))
 	mux.Handle("GET /admin/api/accounts", auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		a, e := s.List(r.Context())
 		if e != nil {

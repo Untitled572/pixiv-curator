@@ -49,3 +49,32 @@ func TestCatalogStatsEligiblePagesFollowDefaultSelectionPreferences(t *testing.T
 	}
 	assertCount(2)
 }
+
+func TestCatalogStatsRefreshesOnlyChangedArtist(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	seedEligibleArtist(t, s, 51, "approved")
+	seedEligibleArtist(t, s, 52, "approved")
+	seedSelectionArtwork(t, s, 511, 51, "safe", "non_ai", nil, 1)
+	seedSelectionArtwork(t, s, 521, 52, "safe", "non_ai", nil, 1)
+	if stats, err := s.CatalogStats(ctx); err != nil || stats.ImagePages != 2 || stats.EligibleImagePages != 2 {
+		t.Fatalf("initial stats=%+v err=%v", stats, err)
+	}
+	if _, err := s.db.ExecContext(ctx, `CREATE TEMP TRIGGER reject_unchanged_summary
+BEFORE INSERT ON catalog_artist_stats WHEN NEW.artist_id=52
+BEGIN SELECT RAISE(ABORT,'unchanged artist was recomputed'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetImageFeedback(ctx, 511, 0, "dislike"); err != nil {
+		t.Fatal(err)
+	}
+	if stats, err := s.CatalogStats(ctx); err != nil || stats.ImagePages != 2 || stats.EligibleImagePages != 1 {
+		t.Fatalf("updated stats=%+v err=%v", stats, err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE image_pages SET width=1200,height=1800 WHERE illust_id=511`); err != nil {
+		t.Fatal(err)
+	}
+	if stats, err := s.CatalogStats(ctx); err != nil || stats.LandscapePages != 1 || stats.PortraitPages != 1 || stats.EligibleImagePages != 1 {
+		t.Fatalf("dimension stats=%+v err=%v", stats, err)
+	}
+}

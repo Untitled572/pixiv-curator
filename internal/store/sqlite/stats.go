@@ -2,11 +2,13 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 
 	"github.com/Untitled572/pixiv-curator/internal/domain"
 )
 
-// CatalogStats reads aggregate counts from the local database only.
+// CatalogStats refreshes changed artists before summing persisted catalog totals.
 func (s *Store) CatalogStats(ctx context.Context) (domain.CatalogStats, error) {
 	var stats domain.CatalogStats
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -14,46 +16,97 @@ func (s *Store) CatalogStats(ctx context.Context) (domain.CatalogStats, error) {
 		return stats, err
 	}
 	defer tx.Rollback()
-	rules, err := defaultSelectionRulesInTx(ctx, tx)
+
+	if err := refreshCatalogArtistStats(ctx, tx); err != nil {
+		return stats, err
+	}
+	overview, err := readCatalogOverview(ctx, tx)
 	if err != nil {
 		return stats, err
 	}
-	where, args, err := selectionWhere(rules, 0, "", nil)
-	if err != nil {
-		return stats, err
-	}
+	stats.Accounts = overview.Accounts
+	stats.LibraryArtists = overview.LibraryArtists
+	stats.BlockedArtists = overview.BlockedArtists
+	stats.CollectingArtists = overview.CollectingArtists
 	var knownSizes int64
-	err = tx.QueryRowContext(ctx, `WITH pages AS (
-	  SELECT COUNT(*) AS total,
-	     COUNT(*) FILTER (WHERE a.rating IN ('r18','r18g')) AS adult,
-	     COUNT(*) FILTER (WHERE p.media_state='indexed') AS indexed,
-	     COUNT(*) FILTER (WHERE p.media_state='unavailable') AS unavailable,
-	     COUNT(*) FILTER (WHERE p.width>0 AND p.height>0) AS known_size,
-	     COUNT(*) FILTER (WHERE p.width>0 AND p.height>0 AND p.width*10>p.height*11) AS landscape,
-	     COUNT(*) FILTER (WHERE p.width>0 AND p.height>0 AND p.height*10>p.width*11) AS portrait
-	  FROM image_pages p JOIN artworks a ON a.id=p.illust_id WHERE a.kind<>'manga'
-	 ) SELECT
-	 (SELECT COUNT(*) FROM accounts WHERE deleted=0),
-	 (SELECT COUNT(*) FROM artists WHERE review_status IN ('approved','blocked')),
-	 (SELECT COUNT(*) FROM artists WHERE review_status IN ('approved','blocked')),
-	 (SELECT COUNT(*) FROM artists WHERE review_status='blocked'),
-	 (SELECT COUNT(*) FROM artists WHERE review_status='approved' AND collection_enabled=1),
-	 (SELECT COUNT(*) FROM artworks WHERE kind<>'manga'),
-	 total, adult, COALESCE(1.0*adult/NULLIF(total,0),0), indexed, unavailable,
-	 known_size, landscape, portrait,
-	 (SELECT COUNT(*) FROM artworks WHERE kind<>'manga' AND rating='unknown'),
-	 (SELECT COUNT(*) FROM artworks WHERE kind<>'manga' AND ai_status='unknown'),
-	 (SELECT COUNT(*) FROM artists ar JOIN artworks a ON a.artist_id=ar.id JOIN image_pages p ON p.illust_id=a.id WHERE `+where+`) FROM pages`, args...).Scan(
-		&stats.Accounts, &stats.Artists, &stats.LibraryArtists, &stats.BlockedArtists,
-		&stats.CollectingArtists, &stats.Artworks, &stats.ImagePages, &stats.R18ImagePages,
-		&stats.R18ImageRatio, &stats.IndexedPages,
+	err = tx.QueryRowContext(ctx, `SELECT
+	 COALESCE(SUM(artworks),0),COALESCE(SUM(pages),0),COALESCE(SUM(adult),0),
+	 COALESCE(SUM(indexed),0),COALESCE(SUM(unavailable),0),COALESCE(SUM(known_size),0),
+	 COALESCE(SUM(landscape),0),COALESCE(SUM(portrait),0),
+	 COALESCE(SUM(unknown_rating),0),COALESCE(SUM(unknown_ai),0),COALESCE(SUM(eligible),0)
+	 FROM catalog_artist_stats`).Scan(
+		&stats.Artworks, &stats.ImagePages, &stats.R18ImagePages, &stats.IndexedPages,
 		&stats.UnavailablePages, &knownSizes, &stats.LandscapePages, &stats.PortraitPages,
 		&stats.UnknownRatingArtworks, &stats.UnknownAIArtworks, &stats.EligibleImagePages,
 	)
 	if err != nil {
 		return stats, err
 	}
+	stats.Artists = stats.LibraryArtists
+	if stats.ImagePages > 0 {
+		stats.R18ImageRatio = float64(stats.R18ImagePages) / float64(stats.ImagePages)
+	}
 	stats.SquarePages = knownSizes - stats.LandscapePages - stats.PortraitPages
 	stats.UnknownOrientationPages = stats.ImagePages - knownSizes
 	return stats, tx.Commit()
+}
+
+func refreshCatalogArtistStats(ctx context.Context, tx *sql.Tx) error {
+	rules, err := defaultSelectionRulesInTx(ctx, tx)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(rules)
+	if err != nil {
+		return err
+	}
+	where, args, err := selectionWhere(rules, 0, "", nil)
+	if err != nil {
+		return err
+	}
+	rulesKey := string(raw)
+	// Force the artist lookup before joining pages, including under broad eligibility rules.
+	args = append([]any{rulesKey, rulesKey}, args...)
+	_, err = tx.ExecContext(ctx, `WITH changed AS MATERIALIZED (
+	  SELECT ar.id FROM artists ar LEFT JOIN catalog_artist_stats st ON st.artist_id=ar.id
+	  WHERE st.artist_id IS NULL OR st.dirty=1 OR st.rules<>?
+	 )
+	 INSERT OR REPLACE INTO catalog_artist_stats
+	 SELECT c.id,?,0,
+	  (SELECT COUNT(*) FROM artworks a WHERE a.artist_id=c.id AND a.kind<>'manga'),
+	  COUNT(p.illust_id),
+	  COUNT(p.illust_id) FILTER (WHERE a.rating IN ('r18','r18g')),
+	  COUNT(*) FILTER (WHERE p.media_state='indexed'),
+	  COUNT(*) FILTER (WHERE p.media_state='unavailable'),
+	  COUNT(*) FILTER (WHERE p.width>0 AND p.height>0),
+	  COUNT(*) FILTER (WHERE p.width>0 AND p.height>0 AND p.width*10>p.height*11),
+	  COUNT(*) FILTER (WHERE p.width>0 AND p.height>0 AND p.height*10>p.width*11),
+	  (SELECT COUNT(*) FROM artworks a WHERE a.artist_id=c.id AND a.kind<>'manga' AND a.rating='unknown'),
+	  (SELECT COUNT(*) FROM artworks a WHERE a.artist_id=c.id AND a.kind<>'manga' AND a.ai_status='unknown'),
+	  (SELECT COUNT(*) FROM artworks a INDEXED BY artworks_artist
+	   CROSS JOIN image_pages p ON p.illust_id=a.id
+	   JOIN artists ar ON ar.id=c.id WHERE a.artist_id=c.id AND `+where+`)
+	 FROM changed c
+	 LEFT JOIN artworks a INDEXED BY artworks_artist ON a.artist_id=c.id AND a.kind<>'manga'
+	 LEFT JOIN image_pages p ON p.illust_id=a.id
+	 GROUP BY c.id`, args...)
+	return err
+}
+
+func (s *Store) CatalogOverview(ctx context.Context) (domain.CatalogOverview, error) {
+	return readCatalogOverview(ctx, s.adminReadDB)
+}
+
+func readCatalogOverview(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (domain.CatalogOverview, error) {
+	var overview domain.CatalogOverview
+	err := db.QueryRowContext(ctx, `SELECT
+	 (SELECT COUNT(*) FROM accounts WHERE deleted=0),
+	 (SELECT COUNT(*) FROM artists WHERE review_status IN ('approved','blocked')),
+	 (SELECT COUNT(*) FROM artists WHERE review_status='blocked'),
+	 (SELECT COUNT(*) FROM artists WHERE review_status='approved' AND collection_enabled=1)`).Scan(
+		&overview.Accounts, &overview.LibraryArtists, &overview.BlockedArtists, &overview.CollectingArtists,
+	)
+	return overview, err
 }

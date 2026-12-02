@@ -80,6 +80,15 @@ func TestLibraryTagRoutesAuthenticateAndRestoreOverride(t *testing.T) {
 	if rec = libraryRequest(h, http.MethodGet, "/admin/api/library/artists?page=1", "", true); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"library_total":1`) || !strings.Contains(rec.Body.String(), `"total":1`) {
 		t.Fatalf("page response status=%d body=%s", rec.Code, rec.Body.String())
 	}
+	if rec = libraryRequest(h, http.MethodGet, "/admin/api/stats/overview", "", false); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated overview status=%d", rec.Code)
+	}
+	rec = libraryRequest(h, http.MethodGet, "/admin/api/stats/overview", "", true)
+	var overview map[string]int64
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &overview) != nil ||
+		!reflect.DeepEqual(overview, map[string]int64{"accounts": 0, "library_artists": 1, "blocked_artists": 0, "collecting_artists": 1}) {
+		t.Fatalf("overview status=%d body=%s", rec.Code, rec.Body.String())
+	}
 	if rec = libraryRequest(h, http.MethodGet, "/admin/api/stats", "", false); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated stats status=%d", rec.Code)
 	}

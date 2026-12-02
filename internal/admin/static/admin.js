@@ -221,7 +221,7 @@
   async function loadLibraryFilters() {
     loadTagOptions();
     try {
-      const result = await api("/admin/api/accounts");
+      const result = await api("/admin/api/account-choices");
       const select = $("#library-account"), selected = select.value;
       const accounts = Array.isArray(result.items) ? result.items : [];
       const options = document.createDocumentFragment(); options.append(new Option("所有账号", ""));
@@ -374,7 +374,8 @@
           }
         });
         trim.disabled = item.trimmed || Number(item.summary?.pages || 0) < 2;
-        if (item.audit_reason === "mostly_two_three_pages") {
+        const ratioReview = item.audit_reason === "excess_page_ratio";
+        if (ratioReview || item.audit_reason === "mostly_two_three_pages") {
           let confirmRemoveLastPages = false;
           const removeLastPages = button(actions, "去掉末页", "button button-small library-trim-button", async () => {
             if (removeLastPages.disabled || libraryRemovalPending) return;
@@ -406,7 +407,9 @@
               if (refresh) await loadLibraryReview();
             }
           });
-          removeLastPages.title = "清理该画师已收录的所有两到三页插画的末页";
+          removeLastPages.title = ratioReview
+            ? "清理该画师已收录的所有多页插画的原始末页"
+            : "清理该画师已收录的所有两到三页插画的原始末页";
         }
         button(actions, "移出图库", "button button-danger button-small", async (event) => {
           const remove = event.currentTarget;
@@ -1202,57 +1205,78 @@
     const page = historyPageNumber.valueAsNumber;
     if (!historyPageNumber.disabled && Number.isInteger(page) && page >= 1 && page <= historyPages) loadHistory(page);
   });
+  let statsLoad = 0;
+  function renderStats(result, pending) {
+    const list = $("#stats-grid");
+    const hasTotals = Object.hasOwn(result, "image_pages");
+    const total = Number(result.image_pages) || 0;
+    const eligible = Number(result.eligible_image_pages) || 0;
+    const ratio = (count, denominator) => denominator > 0 ? (count / denominator * 100).toFixed(1) + "%" : "—";
+    const metrics = [
+      ["image_pages", "全部图片", "按作品分页计数，包含历史记录"],
+      ["artworks", "全部作品", "一个作品可包含多张图片"],
+      ["library_artists", "图库画师", "已收录与已屏蔽画师"],
+      ["accounts", "Pixiv 账号", "当前未删除的账号"],
+      ["indexed_pages", "已索引图片", "不等同于符合当前供图规则"],
+      ["unavailable_pages", "不可用图片", "已记录失效或不可用"],
+      ["collecting_artists", "启用采集", "持续更新目录的画师"],
+      ["blocked_artists", "已屏蔽画师", "始终排除公开供图"],
+      ["eligible_image_pages", "默认可出图图片", hasTotals ? "占全部图片 " + ratio(eligible, total) : ""],
+      ["unknown_ai_artworks", "AI 状态未知作品", "默认不供图，可在偏好中允许"],
+      ["r18_image_pages", "R18 图片", "含 R18G 的已知 R18 图片分页"],
+      ["r18_image_ratio", "R18 占比", "含 R18G；分母为全部图片，包含未知分级"]
+    ];
+    list.replaceChildren();
+    for (const [key, label, note] of metrics) {
+      const card = node("article", "stat-card");
+      const value = !Object.hasOwn(result, key) ? pending : key === "r18_image_ratio" ? `${(Math.max(0, Math.min(1, Number(result[key]) || 0) * 100).toFixed(1))}%` : Number(result[key] || 0).toLocaleString();
+      card.append(node("p", "muted", label), node("strong", "stat-value", value), node("p", "field-help", note)); list.append(card);
+    }
+    const unknown = Number(result.unknown_orientation_pages) || 0;
+    const known = total - unknown;
+    const directions = [["横图", "landscape_pages"], ["竖图", "portrait_pages"], ["方图", "square_pages"]];
+    for (const [label, key] of directions) {
+      const count = Number(result[key]) || 0;
+      const card = node("article", "stat-card");
+      card.title = "大字为占已知尺寸图片的比例";
+      card.append(node("p", "muted", label), node("strong", "stat-value", hasTotals ? ratio(count, known) : pending),
+        node("p", "field-help", hasTotals ? `占全部图片 ${ratio(count, total)}` : ""));
+      list.append(card);
+    }
+    const unknownCard = node("article", "stat-card");
+    unknownCard.append(node("p", "muted", "尺寸未知"), node("strong", "stat-value", hasTotals ? ratio(unknown, total) : pending),
+      node("p", "field-help", hasTotals ? `${unknown.toLocaleString()} 张缺少宽高` : ""));
+    list.append(unknownCard);
+  }
   async function loadStats() {
-    const list = $("#stats-grid"); list.setAttribute("aria-busy", "true");
-    $("#stats-updated").textContent = "正在读取…";
+    const load = ++statsLoad;
+    const label = $("#stats-updated");
+    let overview = {}, finished = false, pending = "读取中";
+    label.textContent = "正在读取…";
+    renderStats(overview, pending);
+    api("/admin/api/stats/overview").then((result) => {
+      if (load !== statsLoad || finished) return;
+      overview = result;
+      renderStats(overview, pending);
+    }).catch(() => { /* The full request can still supply all counts. */ });
     try {
       const result = await api("/admin/api/stats");
-      const total = Number(result.image_pages) || 0;
-      const eligible = Number(result.eligible_image_pages) || 0;
-      const ratio = (count, denominator) => denominator > 0 ? (count / denominator * 100).toFixed(1) + "%" : "—";
-      const metrics = [
-        ["image_pages", "全部图片", "按作品分页计数，包含历史记录"],
-        ["artworks", "全部作品", "一个作品可包含多张图片"],
-        ["library_artists", "图库画师", "已收录与已屏蔽画师"],
-        ["accounts", "Pixiv 账号", "当前未删除的账号"],
-        ["indexed_pages", "已索引图片", "不等同于符合当前供图规则"],
-        ["unavailable_pages", "不可用图片", "已记录失效或不可用"],
-        ["collecting_artists", "启用采集", "持续更新目录的画师"],
-        ["blocked_artists", "已屏蔽画师", "始终排除公开供图"],
-        ["eligible_image_pages", "默认可出图图片", "占全部图片 " + ratio(eligible, total)],
-        ["unknown_ai_artworks", "AI 状态未知作品", "默认不供图，可在偏好中允许"],
-        ["r18_image_pages", "R18 图片", "含 R18G 的已知 R18 图片分页"],
-        ["r18_image_ratio", "R18 占比", "含 R18G；分母为全部图片，包含未知分级"]
-      ];
-      list.replaceChildren();
-      for (const [key, label, note] of metrics) {
-        const card = node("article", "stat-card");
-        const value = key === "r18_image_ratio" ? `${(Math.max(0, Math.min(1, Number(result[key]) || 0) * 100).toFixed(1))}%` : Number(result[key] || 0).toLocaleString();
-        card.append(node("p", "muted", label), node("strong", "stat-value", value), node("p", "field-help", note)); list.append(card);
-      }
-      const unknown = Number(result.unknown_orientation_pages) || 0;
-      const known = total - unknown;
-      const directions = [["横图", "landscape_pages"], ["竖图", "portrait_pages"], ["方图", "square_pages"]];
-      for (const [label, key] of directions) {
-        const count = Number(result[key]) || 0;
-        const card = node("article", "stat-card");
-        card.title = "大字为占已知尺寸图片的比例";
-        card.append(node("p", "muted", label), node("strong", "stat-value", ratio(count, known)),
-          node("p", "field-help", `占全部图片 ${ratio(count, total)}`));
-        list.append(card);
-      }
-      const unknownCard = node("article", "stat-card");
-      unknownCard.append(node("p", "muted", "尺寸未知"), node("strong", "stat-value", ratio(unknown, total)),
-        node("p", "field-help", `${unknown.toLocaleString()} 张缺少宽高`));
-      list.append(unknownCard);
-      $("#stats-updated").textContent = "更新于 " + new Date().toLocaleTimeString();
-    } catch (error) { $("#stats-updated").textContent = "读取失败，可重新刷新。"; report(error, "读取统计"); }
-    finally { list.setAttribute("aria-busy", "false"); }
+      if (load !== statsLoad) return;
+      finished = true;
+      renderStats({ ...result, ...overview });
+      label.textContent = "更新于 " + new Date().toLocaleTimeString();
+    } catch (error) {
+      if (load !== statsLoad) return;
+      pending = "暂不可用";
+      renderStats(overview, pending);
+      label.textContent = "完整统计读取失败，可重新刷新。";
+      report(error, "读取统计");
+    }
   }
   $("#reload-stats").addEventListener("click", loadStats);
   async function loadAPIAccounts() {
     try {
-      const result = await api("/admin/api/accounts"), select = $("#api-account"), current = select.value;
+      const result = await api("/admin/api/account-choices"), select = $("#api-account"), current = select.value;
       select.replaceChildren(new Option("所有来源（包括历史）", ""));
       (result.items || []).forEach((account) => select.add(new Option(account.name || account.id, account.id)));
       if (Array.from(select.options).some((option) => option.value === current)) select.value = current;
