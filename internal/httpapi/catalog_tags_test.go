@@ -3,13 +3,11 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/Untitled572/pixiv-curator/internal/app"
 	"github.com/Untitled572/pixiv-curator/internal/domain"
@@ -100,58 +98,26 @@ func TestLibraryTagRoutesAuthenticateAndRestoreOverride(t *testing.T) {
 	}
 }
 
-type statsSourceFunc func(context.Context) (domain.CatalogStats, error)
-
-func (f statsSourceFunc) CatalogStats(ctx context.Context) (domain.CatalogStats, error) {
-	return f(ctx)
-}
-
-func TestCatalogStatsCacheSharesRefreshAndExpires(t *testing.T) {
-	var cache catalogStatsCache
-	started := make(chan struct{})
-	finish := make(chan struct{})
-	finished := make(chan error, 1)
-	go func() {
-		_, err := cache.get(context.Background(), statsSourceFunc(func(context.Context) (domain.CatalogStats, error) {
-			close(started)
-			<-finish
-			return domain.CatalogStats{ImagePages: 10}, nil
-		}), 0)
-		finished <- err
-	}()
-	<-started
-
-	var loads int
-	load := statsSourceFunc(func(context.Context) (domain.CatalogStats, error) {
-		loads++
-		return domain.CatalogStats{ImagePages: 20}, nil
-	})
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	_, err := cache.get(ctx, load, 0)
-	close(finish)
-	if loadErr := <-finished; loadErr != nil {
-		t.Fatal(loadErr)
+func TestLibraryStatsReflectsCatalogChangesOnNextRequest(t *testing.T) {
+	h, store := newLibraryHandler(t)
+	ctx := context.Background()
+	if err := store.UpsertArtist(ctx, domain.Artist{ID: 81}, "manual", "test"); err != nil {
+		t.Fatal(err)
 	}
-	if !errors.Is(err, context.Canceled) || loads != 0 {
-		t.Fatalf("waiting request: err=%v loads=%d", err, loads)
+	assertArtworks := func(want int64) {
+		t.Helper()
+		rec := libraryRequest(h, http.MethodGet, "/admin/api/stats", "", true)
+		var stats domain.CatalogStats
+		if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" ||
+			json.Unmarshal(rec.Body.Bytes(), &stats) != nil || stats.Artworks != want {
+			t.Fatalf("stats status=%d body=%s, want %d artworks", rec.Code, rec.Body.String(), want)
+		}
 	}
-	if stats, err := cache.get(context.Background(), load, 0); err != nil || stats.ImagePages != 10 || loads != 0 {
-		t.Fatalf("cache hit: stats=%+v err=%v loads=%d", stats, err, loads)
+	assertArtworks(0)
+	if err := store.UpsertArtwork(ctx, domain.Artwork{ID: 82, ArtistID: 81, Kind: "illust", MetadataState: "complete"}); err != nil {
+		t.Fatal(err)
 	}
-	if stats, err := cache.get(context.Background(), load, 1); err != nil || stats.ImagePages != 20 || loads != 1 {
-		t.Fatalf("preferences changed: stats=%+v err=%v loads=%d", stats, err, loads)
-	}
-	cache.validUntil = time.Time{}
-	fail := errors.New("temporary failure")
-	if _, err := cache.get(context.Background(), statsSourceFunc(func(context.Context) (domain.CatalogStats, error) {
-		return domain.CatalogStats{}, fail
-	}), 1); !errors.Is(err, fail) {
-		t.Fatalf("cache miss error=%v, want %v", err, fail)
-	}
-	if stats, err := cache.get(context.Background(), load, 1); err != nil || stats.ImagePages != 20 || loads != 2 {
-		t.Fatalf("cache refresh: stats=%+v err=%v loads=%d", stats, err, loads)
-	}
+	assertArtworks(1)
 }
 
 func TestLibraryStatsRejectMalformedQuery(t *testing.T) {

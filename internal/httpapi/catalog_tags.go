@@ -2,14 +2,10 @@ package httpapi
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/Untitled572/pixiv-curator/internal/domain"
 )
@@ -27,54 +23,8 @@ type catalogStatsStore interface {
 	CatalogStats(context.Context) (domain.CatalogStats, error)
 }
 
-const catalogStatsTTL = 30 * time.Second
-
-type catalogStatsCache struct {
-	mu                 sync.Mutex
-	stats              domain.CatalogStats
-	preferencesVersion int64
-	validUntil         time.Time
-	refreshing         chan struct{}
-}
-
-func (c *catalogStatsCache) get(ctx context.Context, store catalogStatsStore, preferencesVersion int64) (domain.CatalogStats, error) {
-	for {
-		c.mu.Lock()
-		if c.preferencesVersion == preferencesVersion && time.Now().Before(c.validUntil) {
-			stats := c.stats
-			c.mu.Unlock()
-			return stats, nil
-		}
-		if pending := c.refreshing; pending != nil {
-			c.mu.Unlock()
-			select {
-			case <-ctx.Done():
-				return domain.CatalogStats{}, ctx.Err()
-			case <-pending:
-				continue
-			}
-		}
-		c.refreshing = make(chan struct{})
-		c.mu.Unlock()
-
-		stats, err := store.CatalogStats(ctx)
-
-		c.mu.Lock()
-		if err == nil {
-			c.stats = stats
-			c.preferencesVersion = preferencesVersion
-			c.validUntil = time.Now().Add(catalogStatsTTL)
-		}
-		close(c.refreshing)
-		c.refreshing = nil
-		c.mu.Unlock()
-		return stats, err
-	}
-}
-
 // RegisterLibrary adds the authenticated artist tag management routes.
 func RegisterLibrary(mux *http.ServeMux, store libraryTagStore, auth *Auth) {
-	var statsCache catalogStatsCache
 	protect := func(pattern string, handler http.HandlerFunc) { mux.Handle(pattern, auth.Middleware(handler)) }
 	protect("GET /admin/api/library/artists", func(w http.ResponseWriter, r *http.Request) {
 		q, parseErr := url.ParseQuery(r.URL.RawQuery)
@@ -173,20 +123,12 @@ func RegisterLibrary(mux *http.ServeMux, store libraryTagStore, auth *Auth) {
 			apiError(w, domain.ErrInvalid)
 			return
 		}
-		statsStore, ok := store.(interface {
-			catalogStatsStore
-			Setting(context.Context, string) (json.RawMessage, int64, error)
-		})
+		statsStore, ok := store.(catalogStatsStore)
 		if !ok {
 			apiError(w, domain.ErrNotFound)
 			return
 		}
-		_, version, err := statsStore.Setting(r.Context(), "preferences")
-		if err != nil && !errors.Is(err, domain.ErrNotFound) {
-			apiError(w, err)
-			return
-		}
-		stats, err := statsCache.get(r.Context(), statsStore, version)
+		stats, err := statsStore.CatalogStats(r.Context())
 		if err != nil {
 			apiError(w, err)
 			return
