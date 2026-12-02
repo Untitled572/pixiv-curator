@@ -9,7 +9,14 @@ import (
 	"time"
 )
 
-const cleanupShortWorkReason = "mostly_two_three_pages"
+const (
+	cleanupShortWorkReason = "mostly_two_three_pages"
+	cleanupPageRatioReason = "excess_page_ratio"
+)
+
+func cleanupMultiPageReason(reason string) bool {
+	return reason == cleanupShortWorkReason || reason == cleanupPageRatioReason
+}
 
 type cleanupCandidate struct {
 	id       int64
@@ -128,6 +135,13 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 				c.reason = cleanupShortWorkReason
 			}
 		}
+		if total > 0 && pages >= 2*total {
+			c.priority = true
+			if c.reason == "" {
+				c.reason = cleanupPageRatioReason
+				c.weight += 1.5
+			}
+		}
 		c.weight += math.Min(4, .5*math.Log1p(float64(pages)))
 		if pages >= 1000 {
 			c.priority = true
@@ -169,10 +183,10 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 		candidates = append(candidates, c)
 	}
 	// Weighted sampling without replacement, capped at four priority slots.
-	choose := func(priority, allowShort bool) int {
+	choose := func(priority, allowMultiPage bool) int {
 		total := 0.0
 		for _, c := range candidates {
-			if (allowShort || c.reason != cleanupShortWorkReason) && ((priority && c.priority) || (!priority && !c.pending)) {
+			if (allowMultiPage || !cleanupMultiPageReason(c.reason)) && ((priority && c.priority) || (!priority && !c.pending)) {
 				if priority {
 					total += c.weight
 				} else {
@@ -189,7 +203,7 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 		}
 		pick := rand.Float64() * total
 		for i, c := range candidates {
-			if (!allowShort && c.reason == cleanupShortWorkReason) || (priority && !c.priority) || (!priority && c.pending) {
+			if (!allowMultiPage && cleanupMultiPageReason(c.reason)) || (priority && !c.priority) || (!priority && c.pending) {
 				continue
 			}
 			w := c.weight
@@ -207,16 +221,16 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 		}
 		return -1
 	}
-	shortReasons := 0
+	multiPageReasons := 0
 	for pos := 1; pos <= 6; pos++ {
 		priority := pos <= 4
-		allowShort := shortReasons < 2
-		idx := choose(priority, allowShort)
+		allowMultiPage := multiPageReasons < 2
+		idx := choose(priority, allowMultiPage)
 		if idx < 0 && priority {
 			priority = false
-			idx = choose(false, allowShort)
+			idx = choose(false, allowMultiPage)
 		}
-		if idx < 0 && !allowShort {
+		if idx < 0 && !allowMultiPage {
 			idx = choose(false, true)
 		}
 		if idx < 0 {
@@ -229,8 +243,8 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 		if priority {
 			slot = "priority"
 			reason = c.reason
-			if reason == cleanupShortWorkReason {
-				shortReasons++
+			if cleanupMultiPageReason(reason) {
+				multiPageReasons++
 			}
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO library_cleanup_batch(artist_id,position,slot_type,audit_reason,trigger_ai_id) VALUES(?,?,?,?,?)`, c.id, pos, slot, reason, c.aiID)

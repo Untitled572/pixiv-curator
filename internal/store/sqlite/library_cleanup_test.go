@@ -249,6 +249,7 @@ func TestLibraryCleanupShortSamplesAndRemoveLastPages(t *testing.T) {
 	seedSelectionArtwork(t, s, 140, 1, "safe", "non_ai", nil, 2)
 	seedSelectionArtwork(t, s, 141, 1, "safe", "non_ai", nil, 4)
 	seedSelectionArtwork(t, s, 201, 2, "safe", "non_ai", nil, 2)
+	seedSelectionArtwork(t, s, 202, 2, "safe", "non_ai", nil, 1)
 	if _, err := s.db.ExecContext(ctx, `UPDATE artworks SET published_at=id;
 UPDATE artworks SET retained_page_indices='[0,2]' WHERE artist_id=1 AND page_count=3;
 DELETE FROM image_pages WHERE illust_id BETWEEN 101 AND 135 AND page_index=1;
@@ -310,5 +311,46 @@ VALUES ('first','preferred',101,0,1,'trim-test'),('last','preferred',101,2,1,'tr
 	var retained string
 	if err := s.db.QueryRowContext(ctx, `SELECT id FROM distribution_history WHERE request_id='trim-test'`).Scan(&retained); err != nil || retained != "first" {
 		t.Fatalf("history=%q err=%v, want only the retained first page", retained, err)
+	}
+}
+func TestLibraryCleanupPageRatioPreviewsLatestWorkWindow(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	seedEligibleArtist(t, s, 1, "approved")
+	seedEligibleArtist(t, s, 2, "approved")
+
+	seedSelectionArtwork(t, s, 100, 1, "safe", "non_ai", nil, 93)
+	for id := int64(101); id <= 200; id++ {
+		pages := 1
+		if id >= 198 {
+			pages = 4
+		}
+		seedSelectionArtwork(t, s, id, 1, "safe", "non_ai", nil, pages)
+	}
+	seedSelectionArtwork(t, s, 201, 2, "safe", "non_ai", nil, 2)
+	seedSelectionArtwork(t, s, 202, 2, "safe", "non_ai", nil, 1)
+	if _, err := s.db.ExecContext(ctx, `UPDATE artworks SET published_at=id`); err != nil {
+		t.Fatal(err)
+	}
+
+	_, items, _, err := s.LibraryCleanupReview(ctx)
+	if err != nil || len(items) != 2 {
+		t.Fatalf("items=%+v err=%v", items, err)
+	}
+	first := items[0]
+	if first.Artist.ID != 1 || first.AuditReason != cleanupPageRatioReason || len(first.Samples) < 3 || items[1].AuditReason == cleanupPageRatioReason {
+		t.Fatalf("only the artist at the two-to-one threshold should qualify: %+v", items)
+	}
+	seen := map[string]bool{}
+	for _, sample := range first.Samples[:3] {
+		switch sample.IllustID {
+		case "198", "199", "200":
+		default:
+			t.Fatalf("sample outside latest pageable works: %+v", sample)
+		}
+		if seen[sample.IllustID] || sample.PageIndex != 3 || !reflect.DeepEqual(sample.PageIndices, []int{0, 1, 2, 3}) {
+			t.Fatalf("expected a distinct last-page preview: %+v", sample)
+		}
+		seen[sample.IllustID] = true
 	}
 }

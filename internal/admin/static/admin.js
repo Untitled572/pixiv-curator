@@ -325,7 +325,7 @@
           } catch (error) { keep.disabled = false; report(error, "保留画师"); }
         });
         card.append(heading);
-        const reasons = { dislikes: "净踩较多", large_catalog: "图库较大", mostly_two_three_pages: "近期 2–3 页作品居多", low_availability: "供图可用率偏低", recent_ai: "近期出现 AI", recent_manga: "近期漫画较多", no_preview: "长期无图", new_ai: "冷却期间出现 AI", new_dislikes: "冷却期间新增踩", routine: "常规巡检" };
+        const reasons = { dislikes: "净踩较多", large_catalog: "图库较大", mostly_two_three_pages: "近期 2–3 页作品居多", excess_page_ratio: "比例异常", low_availability: "供图可用率偏低", recent_ai: "近期出现 AI", recent_manga: "近期漫画较多", no_preview: "长期无图", new_ai: "冷却期间出现 AI", new_dislikes: "冷却期间新增踩", routine: "常规巡检" };
         card.append(node("p", "field-help", (reasons[item.audit_reason] || "常规巡检") + " · " + artistSummaryText(item.summary || {})));
         const samples = node("div", "library-review-samples");
         (Array.isArray(item.samples) ? item.samples : (item.sample_illust_ids || []).map((illust_id) => ({ illust_id, page_index: 0 }))).slice(0, 6).forEach((sample) => {

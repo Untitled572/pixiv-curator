@@ -231,11 +231,12 @@ func TestCleanupPrioritizesArtistsWithMostlyTwoOrThreeRecentPages(t *testing.T) 
 	if err != nil || len(items) != 3 {
 		t.Fatalf("review items=%+v err=%v", items, err)
 	}
-	if first := items[0]; first.Artist.ID != 1 || first.SlotType != "priority" || first.AuditReason != "mostly_two_three_pages" {
-		t.Fatalf("expected short-work priority, got %+v", first)
-	}
-	for _, item := range items[1:] {
-		if item.AuditReason == "mostly_two_three_pages" {
+	for _, item := range items {
+		if item.Artist.ID == 1 {
+			if item.SlotType != "priority" || item.AuditReason != cleanupShortWorkReason {
+				t.Fatalf("expected short-work priority, got %+v", item)
+			}
+		} else if item.AuditReason == cleanupShortWorkReason {
 			t.Fatalf("artist below the sample or proportion threshold matched: %+v", item)
 		}
 	}

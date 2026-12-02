@@ -101,8 +101,8 @@ func cleanupItems(ctx context.Context, tx *sql.Tx, round int64) ([]domain.Librar
 			continue
 		}
 		seen := map[string]bool{}
-		if item.AuditReason == cleanupShortWorkReason {
-			item.Samples, err = cleanupShortWorkSamples(ctx, tx, item.Artist.ID, round)
+		if cleanupMultiPageReason(item.AuditReason) {
+			item.Samples, err = cleanupMultiPageSamples(ctx, tx, item.Artist.ID, round, item.AuditReason)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -264,17 +264,28 @@ func cleanupSavedSamples(ctx context.Context, tx *sql.Tx, saved []byte) ([]domai
 	return available, nil
 }
 
-// cleanupShortWorkSamples draws from the most recent pageable short works.
-func cleanupShortWorkSamples(ctx context.Context, tx *sql.Tx, artistID, round int64) ([]domain.LibraryCleanupSample, error) {
+func cleanupMultiPageSamples(ctx context.Context, tx *sql.Tx, artistID, round int64, reason string) ([]domain.LibraryCleanupSample, error) {
+	workFilter := `w.page_count IN (2,3)`
+	args := []any{artistID}
+	limit := 30
+	if reason == cleanupPageRatioReason {
+		workFilter = `w.id IN (
+ SELECT id FROM artworks WHERE artist_id=? AND visible=1 AND kind='illust'
+   AND metadata_state='complete' AND page_count>0
+ ORDER BY published_at DESC,id DESC LIMIT 100)`
+		args = append(args, artistID)
+		limit = 100
+	}
+	args = append(args, limit)
 	rows, err := tx.QueryContext(ctx, `SELECT CAST(w.id AS TEXT),w.page_count,
   (SELECT json_group_array(p.page_index ORDER BY p.page_index)
    FROM image_pages p WHERE p.illust_id=w.id AND p.media_state='indexed' AND p.page_index<w.page_count)
  FROM artworks w INDEXED BY artworks_artist
  WHERE w.artist_id=? AND w.visible=1 AND w.kind='illust' AND w.metadata_state='complete'
-   AND w.page_count IN (2,3)
+   AND `+workFilter+`
    AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=w.id AND p.media_state='indexed'
       AND p.page_index<w.page_count LIMIT 1 OFFSET 1)
- ORDER BY w.published_at DESC,w.id DESC LIMIT 30`, artistID)
+ ORDER BY w.published_at DESC,w.id DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
 	}
