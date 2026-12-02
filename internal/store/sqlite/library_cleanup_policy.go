@@ -135,7 +135,7 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 				c.reason = cleanupShortWorkReason
 			}
 		}
-		if total > 0 && pages >= 2*total {
+		if total > 0 && pages >= 50 && pages >= 2*total {
 			c.priority = true
 			if c.reason == "" {
 				c.reason = cleanupPageRatioReason

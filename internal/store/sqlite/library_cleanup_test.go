@@ -376,3 +376,18 @@ func TestLibraryCleanupPageRatioPreviewsLatestWorkWindow(t *testing.T) {
 		}
 	}
 }
+
+func TestLibraryCleanupPageRatioRequiresFiftyImages(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	seedEligibleArtist(t, s, 1, "approved")
+	seedEligibleArtist(t, s, 2, "approved")
+	seedSelectionArtwork(t, s, 101, 1, "safe", "non_ai", nil, 49)
+	seedSelectionArtwork(t, s, 201, 2, "safe", "non_ai", nil, 50)
+
+	_, items, _, err := s.LibraryCleanupReview(ctx)
+	if err != nil || len(items) != 2 || items[0].Artist.ID != 2 ||
+		items[0].AuditReason != cleanupPageRatioReason || items[1].AuditReason == cleanupPageRatioReason {
+		t.Fatalf("only artist with at least 50 pages should qualify, items=%+v err=%v", items, err)
+	}
+}
