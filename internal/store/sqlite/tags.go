@@ -12,19 +12,19 @@ import (
 	"github.com/Untitled572/pixiv-curator/internal/domain"
 )
 
-const artistTagsCTEs = `, recent AS (
+const artistTagsCTEs = `, recent AS MATERIALIZED (
  SELECT w.id,w.artist_id,ROW_NUMBER() OVER(PARTITION BY w.artist_id ORDER BY COALESCE(w.published_at,0) DESC,w.id DESC) AS rn
- FROM artworks w JOIN selected_artists a ON a.id=w.artist_id WHERE w.kind<>'manga'
+ FROM selected_artists a CROSS JOIN artworks w INDEXED BY artworks_artist ON w.artist_id=a.id WHERE w.kind<>'manga'
 ), automatic_counts AS (
  SELECT r.artist_id,t.normalized_name,t.display_name,COUNT(*) AS n
- FROM recent r JOIN artwork_tags at ON at.illust_id=r.id JOIN tags t ON t.id=at.tag_id
+ FROM recent r CROSS JOIN artwork_tags at ON at.illust_id=r.id JOIN tags t ON t.id=at.tag_id
  WHERE r.rn<=100 GROUP BY r.artist_id,t.normalized_name,t.display_name
 ), automatic_ranked AS (
  SELECT artist_id,normalized_name,display_name,ROW_NUMBER() OVER(PARTITION BY artist_id ORDER BY n DESC,normalized_name) AS tag_rank
  FROM automatic_counts
-), effective_tags AS (
+), effective_tags AS MATERIALIZED (
  SELECT o.artist_id,TRIM(j.value) AS display_name,CAST(j.key AS INTEGER) AS tag_order
- FROM artist_tag_overrides o JOIN selected_artists a ON a.id=o.artist_id,json_each(o.tags_json) j
+ FROM selected_artists a CROSS JOIN artist_tag_overrides o ON o.artist_id=a.id,json_each(o.tags_json) j
  UNION ALL
  SELECT ar.artist_id,ar.display_name,ar.tag_rank AS tag_order FROM automatic_ranked ar
  WHERE ar.tag_rank<=8 AND NOT EXISTS(SELECT 1 FROM artist_tag_overrides o WHERE o.artist_id=ar.artist_id)
@@ -95,11 +95,11 @@ func (s *Store) ArtistLibraryPage(ctx context.Context, tag, accountID, collectio
 	var total, libraryTotal int64
 	var items []domain.Artist
 	var err error
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM artists WHERE review_status IN ('approved','blocked')`).Scan(&libraryTotal); err != nil {
+	if err := s.adminReadDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM artists WHERE review_status IN ('approved','blocked')`).Scan(&libraryTotal); err != nil {
 		return nil, 0, 0, 0, "", err
 	}
 	if tag == "" {
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*)`+where, args...).Scan(&total); err != nil {
+		if err := s.adminReadDB.QueryRowContext(ctx, `SELECT COUNT(*)`+where, args...).Scan(&total); err != nil {
 			return nil, 0, 0, 0, "", err
 		}
 		items, err = s.queryLibraryArtists(ctx, "", where, args, sortExpr, direction, offset, pageSize)
@@ -139,7 +139,7 @@ func (s *Store) artistTagQuery(ctx context.Context, tag, accountID, collectionEn
 func (s *Store) queryLibraryArtists(ctx context.Context, tag, where string, args []any, sortExpr, direction string, offset, limit int) ([]domain.Artist, error) {
 	paged := tag == "" && limit > 0
 	orderBy := " ORDER BY a.sort_value " + direction + ",a.id ASC"
-	query := `WITH selected_artists AS (
+	query := `WITH selected_artists AS MATERIALIZED (
  SELECT a.id,a.name,a.account,a.avatar_url,a.review_status,a.collection_enabled,a.remote_followed,` + sortExpr + " AS sort_value" + where
 	if paged {
 		query += " ORDER BY sort_value " + direction + ",a.id ASC LIMIT ? OFFSET ?"
@@ -148,7 +148,7 @@ func (s *Store) queryLibraryArtists(ctx context.Context, tag, where string, args
 	query += ")" + artistTagsCTEs + ` SELECT a.id,a.name,a.account,a.avatar_url,a.review_status,a.collection_enabled,a.remote_followed,
  COALESCE((SELECT json_group_array(display_name) FROM (SELECT display_name FROM effective_tags e WHERE e.artist_id=a.id ORDER BY e.tag_order)), '[]')
  FROM selected_artists a` + orderBy
-	rows, err := s.db.QueryContext(ctx, query, args...)
+	rows, err := s.adminReadDB.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -273,35 +273,8 @@ func (s *Store) ArtistTagsSearch(ctx context.Context, query string, limit int) (
 		return nil, domain.ErrInvalid
 	}
 	needle := strings.ToLower(query)
-	sqlQuery := `SELECT normalized_name,display_name FROM tags`
-	args := []any{}
-	if needle != "" {
-		sqlQuery += ` WHERE instr(normalized_name,?)>0`
-		args = append(args, needle)
-	}
-	sqlQuery += ` ORDER BY normalized_name`
-	rows, err := s.db.QueryContext(ctx, sqlQuery, args...)
-	if err != nil {
-		return nil, err
-	}
-	seen := map[string]string{}
-	for rows.Next() {
-		var normalized, display string
-		if err = rows.Scan(&normalized, &display); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		seen[normalized] = display
-	}
-	if err = rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	if err = rows.Close(); err != nil {
-		return nil, err
-	}
-
-	manual, err := s.db.QueryContext(ctx, `SELECT tags_json FROM artist_tag_overrides`)
+	manualTags := map[string]string{}
+	manual, err := s.adminReadDB.QueryContext(ctx, `SELECT tags_json FROM artist_tag_overrides`)
 	if err != nil {
 		return nil, err
 	}
@@ -319,7 +292,7 @@ func (s *Store) ArtistTagsSearch(ctx context.Context, query string, limit int) (
 		for _, tag := range tags {
 			normalized := strings.ToLower(tag)
 			if needle == "" || strings.Contains(normalized, needle) {
-				seen[normalized] = tag
+				manualTags[normalized] = tag
 			}
 		}
 	}
@@ -329,6 +302,41 @@ func (s *Store) ArtistTagsSearch(ctx context.Context, query string, limit int) (
 	}
 	if err = manual.Close(); err != nil {
 		return nil, err
+	}
+
+	sqlQuery := `SELECT normalized_name,display_name FROM tags`
+	args := []any{}
+	if needle != "" {
+		sqlQuery += ` WHERE instr(normalized_name,?)>0`
+		args = append(args, needle)
+	}
+	sqlQuery += ` ORDER BY normalized_name`
+	if limit > 0 {
+		sqlQuery += ` LIMIT ?`
+		args = append(args, limit+len(manualTags))
+	}
+	rows, err := s.adminReadDB.QueryContext(ctx, sqlQuery, args...)
+	if err != nil {
+		return nil, err
+	}
+	seen := make(map[string]string, len(manualTags))
+	for rows.Next() {
+		var normalized, display string
+		if err = rows.Scan(&normalized, &display); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		seen[normalized] = display
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err = rows.Close(); err != nil {
+		return nil, err
+	}
+	for normalized, display := range manualTags {
+		seen[normalized] = display
 	}
 
 	out := make([]string, 0, len(seen))

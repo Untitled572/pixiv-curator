@@ -78,3 +78,22 @@ BEGIN SELECT RAISE(ABORT,'unchanged artist was recomputed'); END`); err != nil {
 		t.Fatalf("dimension stats=%+v err=%v", stats, err)
 	}
 }
+
+func TestRefreshCatalogStatsPreparesCleanReadPath(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	seedEligibleArtist(t, s, 61, "approved")
+	seedSelectionArtwork(t, s, 611, 61, "safe", "non_ai", nil, 1)
+
+	if err := s.RefreshCatalogStats(ctx); err != nil {
+		t.Fatalf("RefreshCatalogStats: %v", err)
+	}
+	dirty, err := s.catalogStatsNeedRefresh(ctx)
+	if err != nil || dirty {
+		t.Fatalf("catalogStatsNeedRefresh=%v err=%v, want false", dirty, err)
+	}
+	stats, err := s.CatalogStats(ctx)
+	if err != nil || stats.ImagePages != 1 || stats.EligibleImagePages != 1 {
+		t.Fatalf("stats=%+v err=%v", stats, err)
+	}
+}

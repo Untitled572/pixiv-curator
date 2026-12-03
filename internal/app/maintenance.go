@@ -50,6 +50,16 @@ func RunMaintenance(ctx context.Context, s MaintenanceRepository, onError func(e
 			if err := s.CleanupSelectionHistory(ctx); err != nil {
 				onError(err)
 			}
+			if refresher, ok := s.(interface{ RefreshCatalogStats(context.Context) error }); ok {
+				if err := refresher.RefreshCatalogStats(ctx); err != nil {
+					onError(err)
+				}
+			}
+			if cleaner, ok := s.(interface{ CleanupFinishedJobs(context.Context) error }); ok {
+				if err := cleaner.CleanupFinishedJobs(ctx); err != nil {
+					onError(err)
+				}
+			}
 			if err := s.ReclaimFreePages(ctx); err != nil {
 				onError(err)
 			}

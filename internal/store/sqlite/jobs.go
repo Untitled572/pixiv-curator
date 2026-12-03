@@ -246,3 +246,25 @@ func (s *Store) RetryJob(ctx context.Context, id string) (string, error) {
 func (s *Store) Job(ctx context.Context, id string) (domain.Job, error) {
 	return scanJob(s.db.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM jobs WHERE id=?`, id))
 }
+
+const (
+	finishedJobRetention = 30 * 24 * time.Hour
+	finishedJobBatchSize = 2000
+)
+
+// CleanupFinishedJobs deletes expired terminal background jobs in bounded batches
+// while preserving sync_following and recommendation history required by status queries.
+func (s *Store) CleanupFinishedJobs(ctx context.Context) error {
+	return s.cleanupFinishedJobsBefore(ctx, time.Now().Add(-finishedJobRetention))
+}
+
+func (s *Store) cleanupFinishedJobsBefore(ctx context.Context, cutoff time.Time) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM jobs WHERE id IN (
+	 SELECT id FROM jobs
+	 WHERE state IN ('succeeded','failed','canceled')
+	  AND kind IN ('hydrate_artwork','sync_artist','repair_media','follow_artist')
+	  AND updated_at<?
+	 LIMIT ?
+	)`, cutoff.UnixMilli(), finishedJobBatchSize)
+	return err
+}

@@ -378,3 +378,64 @@ func TestJobLanesClaimIndependently(t *testing.T) {
 		t.Fatalf("discovery changed collection lease: %d, %v", syncLeaseUntil, err)
 	}
 }
+
+func TestCleanupFinishedJobsRespectsRetentionKindAndState(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	now := time.Now()
+	expired := now.Add(-31 * 24 * time.Hour).UnixMilli()
+	recent := now.Add(-29 * 24 * time.Hour).UnixMilli()
+
+	insert := func(id, kind, state string, updatedAt int64) {
+		t.Helper()
+		_, err := s.db.ExecContext(ctx,
+			`INSERT INTO jobs(id,kind,dedupe_key,payload_json,state,available_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
+			id, kind, "key:"+id, `{}`, state, updatedAt, updatedAt, updatedAt,
+		)
+		if err != nil {
+			t.Fatalf("insert %s: %v", id, err)
+		}
+	}
+
+	// Should be deleted: terminal state, eligible kind, older than 30 days.
+	insert("old-hydrate", "hydrate_artwork", "succeeded", expired)
+	insert("old-sync-artist", "sync_artist", "failed", expired)
+	insert("old-repair", "repair_media", "canceled", expired)
+	insert("old-follow", "follow_artist", "succeeded", expired)
+
+	// Should be retained: within 30 days, active state, or protected kind.
+	insert("recent-hydrate", "hydrate_artwork", "succeeded", recent)
+	insert("old-pending", "hydrate_artwork", "pending", expired)
+	insert("old-running", "sync_artist", "running", expired)
+	insert("old-sync-following", "sync_following", "succeeded", expired)
+	insert("old-recommend", "recommend_artists", "succeeded", expired)
+	insert("old-refill", "recommendation_refill", "succeeded", expired)
+
+	if err := s.CleanupFinishedJobs(ctx); err != nil {
+		t.Fatalf("CleanupFinishedJobs: %v", err)
+	}
+
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM jobs ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	got := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		got[id] = true
+	}
+	for _, deleted := range []string{"old-hydrate", "old-sync-artist", "old-repair", "old-follow"} {
+		if got[deleted] {
+			t.Errorf("expected %s to be deleted", deleted)
+		}
+	}
+	for _, kept := range []string{"recent-hydrate", "old-pending", "old-running", "old-sync-following", "old-recommend", "old-refill"} {
+		if !got[kept] {
+			t.Errorf("expected %s to be retained", kept)
+		}
+	}
+}

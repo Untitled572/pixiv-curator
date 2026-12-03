@@ -9,7 +9,14 @@ import (
 )
 
 // CatalogStats refreshes changed artists before summing persisted catalog totals.
+// When all persisted rows are clean for the current rules, it serves directly from
+// the read-only pool without acquiring the single writer connection.
 func (s *Store) CatalogStats(ctx context.Context) (domain.CatalogStats, error) {
+	if stats, ok, err := s.readCleanCatalogStats(ctx); err != nil {
+		return stats, err
+	} else if ok {
+		return stats, nil
+	}
 	var stats domain.CatalogStats
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -20,7 +27,93 @@ func (s *Store) CatalogStats(ctx context.Context) (domain.CatalogStats, error) {
 	if err := refreshCatalogArtistStats(ctx, tx); err != nil {
 		return stats, err
 	}
-	overview, err := readCatalogOverview(ctx, tx)
+	stats, err = readCatalogStats(ctx, tx)
+	if err != nil {
+		return stats, err
+	}
+	return stats, tx.Commit()
+}
+
+// RefreshCatalogStats updates dirty or outdated artist stat rows in the background.
+func (s *Store) RefreshCatalogStats(ctx context.Context) error {
+	dirty, err := s.catalogStatsNeedRefresh(ctx)
+	if err != nil || !dirty {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := refreshCatalogArtistStats(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) catalogStatsNeedRefresh(ctx context.Context) (bool, error) {
+	tx, err := s.adminReadDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	rulesKey, err := defaultSelectionRulesKey(ctx, tx)
+	if err != nil {
+		return false, err
+	}
+	var dirty int
+	err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+	 SELECT 1 FROM artists ar LEFT JOIN catalog_artist_stats st ON st.artist_id=ar.id
+	 WHERE st.artist_id IS NULL OR st.dirty=1 OR st.rules<>?
+	)`, rulesKey).Scan(&dirty)
+	return dirty != 0, err
+}
+
+func (s *Store) readCleanCatalogStats(ctx context.Context) (domain.CatalogStats, bool, error) {
+	var stats domain.CatalogStats
+	tx, err := s.adminReadDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return stats, false, err
+	}
+	defer tx.Rollback()
+	rulesKey, err := defaultSelectionRulesKey(ctx, tx)
+	if err != nil {
+		return stats, false, err
+	}
+	var dirty int
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+	 SELECT 1 FROM artists ar LEFT JOIN catalog_artist_stats st ON st.artist_id=ar.id
+	 WHERE st.artist_id IS NULL OR st.dirty=1 OR st.rules<>?
+	)`, rulesKey).Scan(&dirty); err != nil {
+		return stats, false, err
+	}
+	if dirty != 0 {
+		return stats, false, nil
+	}
+	stats, err = readCatalogStats(ctx, tx)
+	if err != nil {
+		return stats, false, err
+	}
+	return stats, true, tx.Commit()
+}
+
+func defaultSelectionRulesKey(ctx context.Context, tx *sql.Tx) (string, error) {
+	rules, err := defaultSelectionRulesInTx(ctx, tx)
+	if err != nil {
+		return "", err
+	}
+	raw, err := json.Marshal(rules)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func readCatalogStats(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}) (domain.CatalogStats, error) {
+	var stats domain.CatalogStats
+	overview, err := readCatalogOverview(ctx, db)
 	if err != nil {
 		return stats, err
 	}
@@ -29,7 +122,7 @@ func (s *Store) CatalogStats(ctx context.Context) (domain.CatalogStats, error) {
 	stats.BlockedArtists = overview.BlockedArtists
 	stats.CollectingArtists = overview.CollectingArtists
 	var knownSizes int64
-	err = tx.QueryRowContext(ctx, `SELECT
+	err = db.QueryRowContext(ctx, `SELECT
 	 COALESCE(SUM(artworks),0),COALESCE(SUM(pages),0),COALESCE(SUM(adult),0),
 	 COALESCE(SUM(indexed),0),COALESCE(SUM(unavailable),0),COALESCE(SUM(known_size),0),
 	 COALESCE(SUM(landscape),0),COALESCE(SUM(portrait),0),
@@ -48,7 +141,7 @@ func (s *Store) CatalogStats(ctx context.Context) (domain.CatalogStats, error) {
 	}
 	stats.SquarePages = knownSizes - stats.LandscapePages - stats.PortraitPages
 	stats.UnknownOrientationPages = stats.ImagePages - knownSizes
-	return stats, tx.Commit()
+	return stats, nil
 }
 
 func refreshCatalogArtistStats(ctx context.Context, tx *sql.Tx) error {

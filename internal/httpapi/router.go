@@ -24,7 +24,7 @@ func NewHandlerWithRoutes(version string, register func(*http.ServeMux)) http.Ha
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not_found"})
 	})
-	return mux
+	return withGzip(mux)
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

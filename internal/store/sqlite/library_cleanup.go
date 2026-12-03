@@ -12,7 +12,14 @@ import (
 )
 
 // LibraryCleanupReview returns the persisted current batch without advancing it.
+// When the batch is already initialized and all active rows have persisted
+// samples, it serves from the read-only pool without waiting on the writer.
 func (s *Store) LibraryCleanupReview(ctx context.Context) (int64, []domain.LibraryCleanupItem, []string, error) {
+	if round, items, kept, ok, err := s.readInitializedCleanupReview(ctx); err != nil {
+		return 0, nil, nil, err
+	} else if ok {
+		return round, items, kept, nil
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, nil, nil, err
@@ -39,6 +46,37 @@ func (s *Store) LibraryCleanupReview(ctx context.Context) (int64, []domain.Libra
 		return 0, nil, nil, err
 	}
 	return round, items, kept, nil
+}
+
+func (s *Store) readInitializedCleanupReview(ctx context.Context) (int64, []domain.LibraryCleanupItem, []string, bool, error) {
+	tx, err := s.adminReadDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return 0, nil, nil, false, err
+	}
+	defer tx.Rollback()
+	var round int64
+	var initialized bool
+	if err = tx.QueryRowContext(ctx, `SELECT round,initialized FROM library_cleanup_state WHERE id=1`).Scan(&round, &initialized); err != nil {
+		return 0, nil, nil, false, err
+	}
+	if !initialized {
+		return 0, nil, nil, false, nil
+	}
+	var missingSamples int
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(
+	 SELECT 1 FROM library_cleanup_batch b JOIN artists a ON a.id=b.artist_id
+	 WHERE a.review_status='approved' AND a.collection_enabled=1 AND b.samples_json IS NULL
+	)`).Scan(&missingSamples); err != nil {
+		return 0, nil, nil, false, err
+	}
+	if missingSamples != 0 {
+		return 0, nil, nil, false, nil
+	}
+	items, kept, err := cleanupItems(ctx, tx, round)
+	if err != nil {
+		return 0, nil, nil, false, err
+	}
+	return round, items, kept, true, tx.Commit()
 }
 
 func cleanupItems(ctx context.Context, tx *sql.Tx, round int64) ([]domain.LibraryCleanupItem, []string, error) {
