@@ -291,8 +291,15 @@ VALUES ('first','preferred',101,0,1,'trim-test'),('last','preferred',101,2,1,'tr
 	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 1, round); err != nil || removed != 37 {
 		t.Fatalf("removed=%d err=%v, want 37", removed, err)
 	}
+	// Work 141 still has 3 retained pages [0,1,2], so repeated calls keep trimming its current last page down to 1 page.
+	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 1, round); err != nil || removed != 1 {
+		t.Fatalf("second removal=%d err=%v, want 1", removed, err)
+	}
+	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 1, round); err != nil || removed != 1 {
+		t.Fatalf("third removal=%d err=%v, want 1", removed, err)
+	}
 	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 1, round); err != nil || removed != 0 {
-		t.Fatalf("retry removed=%d err=%v, want 0", removed, err)
+		t.Fatalf("fourth removal=%d err=%v, want 0", removed, err)
 	}
 	seedSelectionArtwork(t, s, 142, 1, "safe", "non_ai", nil, 3)
 	_, refreshed, _, err = s.LibraryCleanupReview(ctx)
@@ -305,7 +312,7 @@ VALUES ('first','preferred',101,0,1,'trim-test'),('last','preferred',101,2,1,'tr
 		}
 	}
 	seedSelectionArtwork(t, s, 101, 1, "safe", "non_ai", nil, 3)
-	for id, want := range map[int64]int{101: 1, 140: 1, 141: 3, 201: 1} {
+	for id, want := range map[int64]int{101: 1, 140: 1, 141: 1, 201: 1} {
 		var count int
 		if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM image_pages WHERE illust_id=?`, id).Scan(&count); err != nil || count != want {
 			t.Fatalf("work %d pages=%d want=%d err=%v", id, count, want, err)
@@ -360,14 +367,7 @@ func TestLibraryCleanupPageRatioPreviewsLatestWorkWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 1, round); err != nil || removed != 3 {
-		t.Fatalf("four-page works should lose only their last page, removed=%d err=%v", removed, err)
-	}
-	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 1, round); err != nil || removed != 0 {
-		t.Fatalf("retry removed=%d err=%v", removed, err)
-	}
-	var sparse int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM image_pages WHERE illust_id=100 AND page_index=92`).Scan(&sparse); err != nil || sparse != 1 {
-		t.Fatalf("sole remaining page must be retained, count=%d err=%v", sparse, err)
+		t.Fatalf("four-page works should lose their current last page, removed=%d err=%v", removed, err)
 	}
 	_, refreshed, _, err := s.LibraryCleanupReview(ctx)
 	if err != nil || !reflect.DeepEqual(first.SampleIllustIDs, refreshed[0].SampleIllustIDs) {
@@ -377,6 +377,123 @@ func TestLibraryCleanupPageRatioPreviewsLatestWorkWindow(t *testing.T) {
 		if sample.PageIndex != 2 {
 			t.Fatalf("preview did not move to the last retained page: %+v", sample)
 		}
+	}
+	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 1, round); err != nil || removed != 3 {
+		t.Fatalf("second removal=%d err=%v, want 3", removed, err)
+	}
+	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 1, round); err != nil || removed != 3 {
+		t.Fatalf("third removal=%d err=%v, want 3", removed, err)
+	}
+	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 1, round); err != nil || removed != 0 {
+		t.Fatalf("fourth removal=%d err=%v, want 0", removed, err)
+	}
+	var sparse int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM image_pages WHERE illust_id=100 AND page_index=92`).Scan(&sparse); err != nil || sparse != 1 {
+		t.Fatalf("sole remaining page must be retained, count=%d err=%v", sparse, err)
+	}
+}
+
+func TestLibraryCleanupNonMultiPageReasonIncludesTwoMultiPageLastPreviews(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	seedEligibleArtist(t, s, 1, "approved")
+	for id := int64(101); id <= 104; id++ {
+		seedSelectionArtwork(t, s, id, 1, "safe", "non_ai", nil, 1)
+	}
+	for id := int64(201); id <= 204; id++ {
+		seedSelectionArtwork(t, s, id, 1, "safe", "non_ai", nil, 4)
+	}
+	if _, err := s.SetImageFeedback(ctx, 101, 0, "dislike"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE artworks SET published_at=id`); err != nil {
+		t.Fatal(err)
+	}
+
+	round, items, _, err := s.LibraryCleanupReview(ctx)
+	if err != nil || len(items) != 1 || len(items[0].Samples) != 6 {
+		t.Fatalf("round=%d items=%+v err=%v", round, items, err)
+	}
+	if cleanupMultiPageReason(items[0].AuditReason) {
+		t.Fatalf("expected non-multipage audit reason, got %q", items[0].AuditReason)
+	}
+	if items[0].Samples[0].IllustID != "101" || items[0].Samples[0].Reason != "dislike" {
+		t.Fatalf("expected dislike risk sample first, got %+v", items[0].Samples[0])
+	}
+	multiCount := 0
+	for _, sample := range items[0].Samples[1:3] {
+		if sample.PageCount != 4 || sample.PageIndex != 3 || !reflect.DeepEqual(sample.PageIndices, []int{0, 1, 2, 3}) {
+			t.Fatalf("expected recent multipage last-page preview, got %+v", sample)
+		}
+		multiCount++
+	}
+	if multiCount != 2 {
+		t.Fatalf("multiCount=%d want 2", multiCount)
+	}
+
+	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 1, round); err != nil || removed != 4 {
+		t.Fatalf("first removal=%d err=%v, want 4", removed, err)
+	}
+	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 1, round); err != nil || removed != 4 {
+		t.Fatalf("second removal=%d err=%v, want 4", removed, err)
+	}
+	_, refreshed, _, err := s.LibraryCleanupReview(ctx)
+	if err != nil || len(refreshed) != 1 {
+		t.Fatalf("refreshed=%+v err=%v", refreshed, err)
+	}
+	for _, sample := range refreshed[0].Samples[1:3] {
+		if sample.PageIndex != 1 || !reflect.DeepEqual(sample.PageIndices, []int{0, 1}) {
+			t.Fatalf("expected preview to advance after two removals, got %+v", sample)
+		}
+	}
+}
+
+func TestLibraryCleanupDislikedMultiPageSampleSupportsPaging(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	seedEligibleArtist(t, s, 1, "approved")
+	seedSelectionArtwork(t, s, 301, 1, "safe", "non_ai", nil, 5)
+	seedSelectionArtwork(t, s, 302, 1, "safe", "non_ai", nil, 1)
+	if _, err := s.SetImageFeedback(ctx, 301, 2, "dislike"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE artworks SET published_at=id`); err != nil {
+		t.Fatal(err)
+	}
+
+	round, items, _, err := s.LibraryCleanupReview(ctx)
+	if err != nil || len(items) != 1 || len(items[0].Samples) < 1 {
+		t.Fatalf("round=%d items=%+v err=%v", round, items, err)
+	}
+	first := items[0].Samples[0]
+	if first.IllustID != "301" || first.Reason != "dislike" || first.PageIndex != 2 || first.PageCount != 5 || !reflect.DeepEqual(first.PageIndices, []int{0, 1, 2, 3, 4}) {
+		t.Fatalf("initial disliked multipage sample=%+v", first)
+	}
+
+	// Simulate legacy saved samples_json without page_count/page_indices and verify read-back hydrates them.
+	if _, err := s.db.ExecContext(ctx, `UPDATE library_cleanup_batch SET samples_json='[{"illust_id":"301","page_index":2,"reason":"dislike"}]' WHERE artist_id=1`); err != nil {
+		t.Fatal(err)
+	}
+	_, legacyLoaded, _, err := s.LibraryCleanupReview(ctx)
+	if err != nil || len(legacyLoaded) != 1 || len(legacyLoaded[0].Samples) != 1 {
+		t.Fatalf("legacyLoaded=%+v err=%v", legacyLoaded, err)
+	}
+	got := legacyLoaded[0].Samples[0]
+	if got.PageIndex != 2 || got.Reason != "dislike" || got.PageCount != 5 || !reflect.DeepEqual(got.PageIndices, []int{0, 1, 2, 3, 4}) {
+		t.Fatalf("legacy hydrated disliked sample=%+v", got)
+	}
+
+	// Removing last page shrinks page_indices while keeping the exact disliked page.
+	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 1, round); err != nil || removed != 1 {
+		t.Fatalf("removed=%d err=%v, want 1", removed, err)
+	}
+	_, afterTrim, _, err := s.LibraryCleanupReview(ctx)
+	if err != nil || len(afterTrim) != 1 || len(afterTrim[0].Samples) != 1 {
+		t.Fatalf("afterTrim=%+v err=%v", afterTrim, err)
+	}
+	got = afterTrim[0].Samples[0]
+	if got.PageIndex != 2 || got.Reason != "dislike" || got.PageCount != 5 || !reflect.DeepEqual(got.PageIndices, []int{0, 1, 2, 3}) {
+		t.Fatalf("after trim disliked sample=%+v", got)
 	}
 }
 

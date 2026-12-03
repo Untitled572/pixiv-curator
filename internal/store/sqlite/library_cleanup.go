@@ -139,8 +139,9 @@ func cleanupItems(ctx context.Context, tx *sql.Tx, round int64) ([]domain.Librar
 			continue
 		}
 		seen := map[string]bool{}
-		if cleanupMultiPageReason(item.AuditReason) {
-			item.Samples, err = cleanupMultiPageSamples(ctx, tx, item.Artist.ID, round, item.AuditReason)
+		isMultiPageReason := cleanupMultiPageReason(item.AuditReason)
+		if isMultiPageReason {
+			item.Samples, err = cleanupMultiPageSamples(ctx, tx, item.Artist.ID, round, item.AuditReason, 3)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -168,19 +169,35 @@ func cleanupItems(ctx context.Context, tx *sql.Tx, round int64) ([]domain.Librar
 			}
 		}
 		// Prefer the exact disliked page; one sample per work.
-		rows, err = tx.QueryContext(ctx, `SELECT CAST(w.id AS TEXT), f.page_index FROM artworks w JOIN image_feedback f ON f.illust_id=w.id AND f.value='dislike' JOIN image_pages p ON p.illust_id=f.illust_id AND p.page_index=f.page_index AND p.media_state='indexed' WHERE w.artist_id=? AND w.visible=1 ORDER BY f.updated_at DESC,w.id DESC`, item.Artist.ID)
+		rows, err = tx.QueryContext(ctx, `SELECT CAST(w.id AS TEXT), f.page_index, w.page_count,
+  (SELECT json_group_array(p2.page_index ORDER BY p2.page_index)
+   FROM image_pages p2 WHERE p2.illust_id=w.id AND p2.media_state='indexed' AND p2.page_index<w.page_count)
+ FROM artworks w
+ JOIN image_feedback f ON f.illust_id=w.id AND f.value='dislike'
+ JOIN image_pages p ON p.illust_id=f.illust_id AND p.page_index=f.page_index AND p.media_state='indexed'
+ WHERE w.artist_id=? AND w.visible=1
+ ORDER BY f.updated_at DESC,w.id DESC`, item.Artist.ID)
 		if err != nil {
 			return nil, nil, err
 		}
 		for rows.Next() {
 			var id string
-			var page int
-			if err = rows.Scan(&id, &page); err != nil {
+			var page, pageCount int
+			var rawPages []byte
+			if err = rows.Scan(&id, &page, &pageCount, &rawPages); err != nil {
 				rows.Close()
 				return nil, nil, err
 			}
-			if len(item.Samples)-prefix < 2 {
-				add(id, page, "dislike")
+			if len(item.Samples)-prefix < 2 && len(item.Samples) < 6 && !seen[id] {
+				seen[id] = true
+				sample := domain.LibraryCleanupSample{IllustID: id, PageIndex: page, Reason: "dislike"}
+				var indices []int
+				if len(rawPages) > 0 && json.Unmarshal(rawPages, &indices) == nil && pageCount > 1 && len(indices) > 1 {
+					sample.PageCount = pageCount
+					sample.PageIndices = indices
+				}
+				item.Samples = append(item.Samples, sample)
+				item.SampleIllustIDs = append(item.SampleIllustIDs, id)
 			}
 		}
 		err = rows.Err()
@@ -208,6 +225,25 @@ func cleanupItems(ctx context.Context, tx *sql.Tx, round int64) ([]domain.Librar
 			rows.Close()
 			if err != nil {
 				return nil, nil, err
+			}
+		}
+		if !isMultiPageReason {
+			extra, err := cleanupMultiPageSamples(ctx, tx, item.Artist.ID, round, cleanupPageRatioReason, 6)
+			if err != nil {
+				return nil, nil, err
+			}
+			added := 0
+			for _, sample := range extra {
+				if added >= 2 || len(item.Samples) >= 6 {
+					break
+				}
+				if seen[sample.IllustID] {
+					continue
+				}
+				seen[sample.IllustID] = true
+				item.Samples = append(item.Samples, sample)
+				item.SampleIllustIDs = append(item.SampleIllustIDs, sample.IllustID)
+				added++
 			}
 		}
 		risk := len(item.Samples) - prefix
@@ -272,11 +308,13 @@ func cleanupSavedSamples(ctx context.Context, tx *sql.Tx, saved []byte) ([]domai
 	}
 	available := samples[:0]
 	for _, sample := range samples {
+		wantAllPages := sample.PageCount > 0 || sample.Reason == "dislike"
+		var pageCount int
 		var pages []byte
-		err := tx.QueryRowContext(ctx, `SELECT json_group_array(p.page_index ORDER BY p.page_index)
+		err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(w.page_count),0), COALESCE(json_group_array(p.page_index ORDER BY p.page_index),'[]')
  FROM artworks w JOIN image_pages p ON p.illust_id=w.id AND p.media_state='indexed'
  WHERE w.id=? AND w.visible=1 AND p.page_index<w.page_count AND (? OR p.page_index IN (0,?))`,
-			sample.IllustID, sample.PageCount > 0, sample.PageIndex).Scan(&pages)
+			sample.IllustID, wantAllPages, sample.PageIndex).Scan(&pageCount, &pages)
 		if err != nil {
 			return nil, err
 		}
@@ -287,10 +325,32 @@ func cleanupSavedSamples(ctx context.Context, tx *sql.Tx, saved []byte) ([]domai
 		if len(indices) == 0 {
 			continue
 		}
+		if sample.Reason == "dislike" {
+			hasExact := false
+			for _, idx := range indices {
+				if idx == sample.PageIndex {
+					hasExact = true
+					break
+				}
+			}
+			if !hasExact {
+				sample.PageIndex = indices[0]
+				sample.Reason = ""
+			}
+			if pageCount > 1 && len(indices) > 1 {
+				sample.PageCount = pageCount
+				sample.PageIndices = indices
+			} else {
+				sample.PageCount = 0
+				sample.PageIndices = nil
+			}
+			available = append(available, sample)
+			continue
+		}
 		if sample.PageCount > 0 {
 			sample.PageIndices = indices
 		}
-		// Short works show their last retained page. Ordinary samples keep
+		// Multi-page previews show their last retained page. Ordinary samples keep
 		// the exact page when available, falling back to the first page.
 		page := indices[len(indices)-1]
 		if sample.PageCount == 0 && page != sample.PageIndex {
@@ -302,7 +362,7 @@ func cleanupSavedSamples(ctx context.Context, tx *sql.Tx, saved []byte) ([]domai
 	return available, nil
 }
 
-func cleanupMultiPageSamples(ctx context.Context, tx *sql.Tx, artistID, round int64, reason string) ([]domain.LibraryCleanupSample, error) {
+func cleanupMultiPageSamples(ctx context.Context, tx *sql.Tx, artistID, round int64, reason string, maxCount int) ([]domain.LibraryCleanupSample, error) {
 	workFilter := `w.page_count IN (2,3)`
 	args := []any{artistID}
 	limit := 30
@@ -346,7 +406,7 @@ func cleanupMultiPageSamples(ctx context.Context, tx *sql.Tx, artistID, round in
 	}
 	rng := rand.New(rand.NewPCG(uint64(round), uint64(artistID)))
 	rng.Shuffle(len(samples), func(i, j int) { samples[i], samples[j] = samples[j], samples[i] })
-	return samples[:min(3, len(samples))], nil
+	return samples[:min(maxCount, len(samples))], nil
 }
 
 // NextLibraryCleanup advances only from the caller's current round.

@@ -70,7 +70,8 @@ UPDATE artworks SET retained_page_indices=limits.page_indices FROM limits WHERE 
 	return total, target, nil
 }
 
-// RemoveLibraryArtistLastPages prunes original final pages for the current review artist.
+// RemoveLibraryArtistLastPages prunes the current last retained page for each
+// multi-page visible illustration of the review artist, keeping at least one page.
 func (s *Store) RemoveLibraryArtistLastPages(ctx context.Context, id, round int64) (int64, error) {
 	if id <= 0 || round <= 0 {
 		return 0, domain.ErrInvalid
@@ -96,19 +97,26 @@ func (s *Store) RemoveLibraryArtistLastPages(ctx context.Context, id, round int6
 		return 0, err
 	}
 
-	scope := `w.visible=1 AND w.kind='illust' AND w.page_count>=2
- AND EXISTS(SELECT 1 FROM image_pages other WHERE other.illust_id=w.id AND other.page_index<>w.page_count-1)`
-
-	_, err = tx.ExecContext(ctx, `UPDATE artworks AS w SET retained_page_indices=(
- SELECT json_group_array(p.page_index ORDER BY p.page_index)
- FROM image_pages p WHERE p.illust_id=w.id AND p.page_index<>w.page_count-1
+	_, err = tx.ExecContext(ctx, `WITH targets AS MATERIALIZED (
+ SELECT w.id AS illust_id, MAX(p.page_index) AS last_page
+ FROM artworks w
+ JOIN image_pages p ON p.illust_id=w.id
+ WHERE w.artist_id=? AND w.visible=1 AND w.kind='illust' AND w.page_count>=2
+ GROUP BY w.id
+ HAVING COUNT(*)>=2
 )
-WHERE w.artist_id=? AND `+scope+`
-AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=w.id AND p.page_index=w.page_count-1)`, id)
+UPDATE artworks AS w
+SET retained_page_indices=(
+ SELECT json_group_array(p.page_index ORDER BY p.page_index)
+ FROM image_pages p
+ WHERE p.illust_id=w.id AND p.page_index<>targets.last_page
+)
+FROM targets
+WHERE w.id=targets.illust_id`, id)
 	if err != nil {
 		return 0, err
 	}
-	removed, err := deleteExcludedArtistPages(ctx, tx, id, scope)
+	removed, err := deleteExcludedArtistPages(ctx, tx, id, "")
 	if err != nil {
 		return 0, err
 	}

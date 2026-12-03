@@ -405,7 +405,7 @@
             if (refresh) await loadLibraryReview();
           }
         });
-        removeLastPages.title = "清理该画师已收录的所有多页插画的原始末页";
+        removeLastPages.title = "清理该画师当前仍有多页的插画的最后一页（可多次点击，每件至少保留 1 页）";
         button(actions, "移出图库", "button button-danger button-small", async (event) => {
           const remove = event.currentTarget;
           if (remove.disabled || libraryRemovalPending) return;
