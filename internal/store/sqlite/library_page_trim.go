@@ -70,7 +70,7 @@ UPDATE artworks SET retained_page_indices=limits.page_indices FROM limits WHERE 
 	return total, target, nil
 }
 
-// RemoveLibraryArtistLastPages prunes original final pages within the review reason's scope.
+// RemoveLibraryArtistLastPages prunes original final pages for the current review artist.
 func (s *Store) RemoveLibraryArtistLastPages(ctx context.Context, id, round int64) (int64, error) {
 	if id <= 0 || round <= 0 {
 		return 0, domain.ErrInvalid
@@ -81,14 +81,14 @@ func (s *Store) RemoveLibraryArtistLastPages(ctx context.Context, id, round int6
 	}
 	defer tx.Rollback()
 
-	var reason string
-	err = tx.QueryRowContext(ctx, `SELECT b.audit_reason
+	var matched int
+	err = tx.QueryRowContext(ctx, `SELECT 1
  FROM library_cleanup_batch b JOIN artists a ON a.id=b.artist_id
  JOIN library_cleanup_state state ON state.id=1 AND state.initialized=1 AND state.round=?
- WHERE b.artist_id=? AND b.kept=0 AND b.audit_reason IN (?,?)
+ WHERE b.artist_id=? AND b.kept=0
  AND a.review_status='approved' AND a.collection_enabled=1
  AND NOT EXISTS(SELECT 1 FROM jobs WHERE dedupe_key=? AND state IN ('pending','running','retry_wait','paused_auth'))`,
-		round, id, cleanupShortWorkReason, cleanupPageRatioReason, fmt.Sprintf("artist-restore:%d", id)).Scan(&reason)
+		round, id, fmt.Sprintf("artist-restore:%d", id)).Scan(&matched)
 	if err == sql.ErrNoRows {
 		return 0, domain.ErrConflict
 	}
@@ -98,9 +98,6 @@ func (s *Store) RemoveLibraryArtistLastPages(ctx context.Context, id, round int6
 
 	scope := `w.visible=1 AND w.kind='illust' AND w.page_count>=2
  AND EXISTS(SELECT 1 FROM image_pages other WHERE other.illust_id=w.id AND other.page_index<>w.page_count-1)`
-	if reason == cleanupShortWorkReason {
-		scope += " AND w.page_count<=3"
-	}
 
 	_, err = tx.ExecContext(ctx, `UPDATE artworks AS w SET retained_page_indices=(
  SELECT json_group_array(p.page_index ORDER BY p.page_index)

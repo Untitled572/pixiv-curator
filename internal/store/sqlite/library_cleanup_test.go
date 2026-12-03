@@ -282,11 +282,14 @@ VALUES ('first','preferred',101,0,1,'trim-test'),('last','preferred',101,2,1,'tr
 	if _, err := s.RemoveLibraryArtistLastPages(ctx, 1, round+1); !errors.Is(err, domain.ErrConflict) {
 		t.Fatalf("stale round: %v", err)
 	}
-	if _, err := s.RemoveLibraryArtistLastPages(ctx, 2, round); !errors.Is(err, domain.ErrConflict) {
-		t.Fatalf("unrelated review reason: %v", err)
+	if _, err := s.db.ExecContext(ctx, `UPDATE library_cleanup_batch SET audit_reason='large_catalog' WHERE artist_id=2`); err != nil {
+		t.Fatal(err)
 	}
-	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 1, round); err != nil || removed != 36 {
-		t.Fatalf("removed=%d err=%v, want 36", removed, err)
+	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 2, round); err != nil || removed != 1 {
+		t.Fatalf("ordinary review reason removed=%d err=%v, want 1", removed, err)
+	}
+	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 1, round); err != nil || removed != 37 {
+		t.Fatalf("removed=%d err=%v, want 37", removed, err)
 	}
 	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 1, round); err != nil || removed != 0 {
 		t.Fatalf("retry removed=%d err=%v, want 0", removed, err)
@@ -302,7 +305,7 @@ VALUES ('first','preferred',101,0,1,'trim-test'),('last','preferred',101,2,1,'tr
 		}
 	}
 	seedSelectionArtwork(t, s, 101, 1, "safe", "non_ai", nil, 3)
-	for id, want := range map[int64]int{101: 1, 140: 1, 141: 4, 201: 2} {
+	for id, want := range map[int64]int{101: 1, 140: 1, 141: 3, 201: 1} {
 		var count int
 		if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM image_pages WHERE illust_id=?`, id).Scan(&count); err != nil || count != want {
 			t.Fatalf("work %d pages=%d want=%d err=%v", id, count, want, err)
