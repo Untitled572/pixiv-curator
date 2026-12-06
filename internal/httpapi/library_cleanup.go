@@ -147,6 +147,36 @@ func RegisterLibraryCleanup(mux *http.ServeMux, store libraryCleanupStore, auth 
 			writeJSON(w, http.StatusOK, map[string]int64{"removed": removed})
 		})))
 	}
+	if pruningOld, ok := store.(interface {
+		RemoveLibraryArtistOldArtworks(context.Context, int64, int64) (int64, int64, int64, error)
+	}); ok {
+		mux.Handle("POST /admin/api/library/artists/{id}/remove-old-artworks", auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+			if err != nil || id <= 0 || r.URL.RawQuery != "" {
+				apiError(w, domain.ErrInvalid)
+				return
+			}
+			var in struct {
+				Round int64 `json:"round"`
+			}
+			if !decodeBody(w, r, &in) {
+				return
+			}
+			ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+			defer cancel()
+			before, after, removedPages, err := pruningOld.RemoveLibraryArtistOldArtworks(ctx, id, in.Round)
+			if err != nil {
+				apiError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]int64{
+				"before":        before,
+				"after":         after,
+				"removed":       before - after,
+				"removed_pages": removedPages,
+			})
+		})))
+	}
 	if restoring, ok := store.(interface {
 		RestoreLibraryArtistPages(context.Context, int64) (string, error)
 	}); ok {

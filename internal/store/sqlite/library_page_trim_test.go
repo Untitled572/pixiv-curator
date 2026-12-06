@@ -46,8 +46,13 @@ SELECT printf('trim/%d/%d',illust_id,page_index),'preferred',illust_id,page_inde
 	if before != 30 || after != 15 || err != nil {
 		t.Fatalf("before=%d after=%d err=%v", before, after, err)
 	}
-	if _, _, err = s.TrimLibraryArtistPages(ctx, 1, round); !errors.Is(err, domain.ErrConflict) {
-		t.Fatalf("repeated trim: %v", err)
+	before, after, err = s.TrimLibraryArtistPages(ctx, 1, round)
+	if before != 15 || after != 10 || err != nil {
+		t.Fatalf("second trim: before=%d after=%d err=%v", before, after, err)
+	}
+	before, after, err = s.TrimLibraryArtistPages(ctx, 1, round)
+	if before != 10 || after != 10 || err != nil {
+		t.Fatalf("floor trim: before=%d after=%d err=%v", before, after, err)
 	}
 	const storedPages = `SELECT group_concat(illust_id || '/' || page_index) FROM (SELECT illust_id,page_index FROM image_pages ORDER BY illust_id,page_index)`
 	var sampled, rescanned string
@@ -63,7 +68,7 @@ SELECT printf('trim/%d/%d',illust_id,page_index),'preferred',illust_id,page_inde
 		t.Fatalf("retained pages changed on rescan: before %q, after %q, err=%v", sampled, rescanned, err)
 	}
 	_, batch, _, err = s.LibraryCleanupReview(ctx)
-	if err != nil || len(batch) != 1 || !batch[0].Trimmed || batch[0].Summary.Pages != 15 || batch[0].Summary.Artworks != 10 || batch[0].Summary.Likes != 1 || !batch[0].Artist.CollectionEnabled {
+	if err != nil || len(batch) != 1 || !batch[0].Trimmed || batch[0].Summary.Pages != 10 || batch[0].Summary.Artworks != 10 || batch[0].Summary.Likes != 1 || !batch[0].Artist.CollectionEnabled {
 		t.Fatalf("batch=%+v err=%v", batch, err)
 	}
 	rows, err := s.db.Query(`SELECT illust_id FROM image_pages WHERE page_index=0 ORDER BY illust_id`)
@@ -94,7 +99,7 @@ SELECT printf('trim/%d/%d',illust_id,page_index),'preferred',illust_id,page_inde
 	if err = s.db.QueryRow(`SELECT count(*) FROM image_pages WHERE illust_id=?`, newWork.ID).Scan(&newlyCollected); err != nil || newlyCollected != newWork.PageCount {
 		t.Fatalf("new work pages=%d err=%v", newlyCollected, err)
 	}
-	if err = s.db.QueryRow(`SELECT count(*) FROM distribution_history WHERE request_id='trim'`).Scan(&history); err != nil || history != 15 {
+	if err = s.db.QueryRow(`SELECT count(*) FROM distribution_history WHERE request_id='trim'`).Scan(&history); err != nil || history != 10 {
 		t.Fatalf("retained history rows=%d err=%v", history, err)
 	}
 
@@ -122,5 +127,94 @@ SELECT printf('trim/%d/%d',illust_id,page_index),'preferred',illust_id,page_inde
 	var restored int
 	if err = s.db.QueryRow(`SELECT count(*) FROM image_pages`).Scan(&restored); err != nil || restored != 33 {
 		t.Fatalf("restored pages: %d, err=%v", restored, err)
+	}
+}
+
+func TestRemoveLibraryArtistOldArtworksAndTrimmedOrdering(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	for _, artistID := range []int64{1, 2, 3} {
+		seedEligibleArtist(t, s, artistID, "approved")
+	}
+	// Artist 1: 100 works for 90% old-artwork pruning (100 -> 90 -> 81).
+	for i := int64(1); i <= 100; i++ {
+		seedSelectionArtwork(t, s, 1000+i, 1, "safe", "non_ai", nil, 1)
+	}
+	// Artist 2: multi-page works for trim.
+	for i := int64(1); i <= 4; i++ {
+		seedSelectionArtwork(t, s, 2000+i, 2, "safe", "non_ai", nil, 3)
+	}
+	// Artist 3: multi-page works for remove-last-pages.
+	for i := int64(1); i <= 4; i++ {
+		seedSelectionArtwork(t, s, 3000+i, 3, "safe", "non_ai", nil, 2)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE artworks SET published_at=id`); err != nil {
+		t.Fatal(err)
+	}
+
+	round, items, _, err := s.LibraryCleanupReview(ctx)
+	if err != nil || len(items) != 3 {
+		t.Fatalf("round=%d items=%d err=%v", round, len(items), err)
+	}
+
+	// 1. Artist 2: trim pages.
+	if before, after, err := s.TrimLibraryArtistPages(ctx, 2, round); err != nil || before != 12 || after != 6 {
+		t.Fatalf("artist 2 trim: before=%d after=%d err=%v", before, after, err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE artists SET trimmed_at=1000 WHERE id=2`); err != nil {
+		t.Fatal(err)
+	}
+	// 2. Artist 3: remove last pages.
+	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 3, round); err != nil || removed != 4 {
+		t.Fatalf("artist 3 remove last pages: removed=%d err=%v", removed, err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE artists SET trimmed_at=2000 WHERE id=3`); err != nil {
+		t.Fatal(err)
+	}
+	// 3. Artist 1: remove oldest 10% twice (100 -> 90 -> 81).
+	before, after, removedPages, err := s.RemoveLibraryArtistOldArtworks(ctx, 1, round)
+	if err != nil || before != 100 || after != 90 || removedPages != 10 {
+		t.Fatalf("first old-artwork prune: before=%d after=%d removedPages=%d err=%v", before, after, removedPages, err)
+	}
+	before, after, removedPages, err = s.RemoveLibraryArtistOldArtworks(ctx, 1, round)
+	if err != nil || before != 90 || after != 81 || removedPages != 9 {
+		t.Fatalf("second old-artwork prune: before=%d after=%d removedPages=%d err=%v", before, after, removedPages, err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE artists SET trimmed_at=3000 WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify oldest 19 works (1001..1019) are hidden/pruned and newest 81 (1020..1100) remain.
+	var minRemaining, remainingCount int64
+	if err := s.db.QueryRowContext(ctx, `SELECT MIN(id), COUNT(*) FROM artworks WHERE artist_id=1 AND visible=1`).Scan(&minRemaining, &remainingCount); err != nil || minRemaining != 1020 || remainingCount != 81 {
+		t.Fatalf("remaining works: min=%d count=%d err=%v", minRemaining, remainingCount, err)
+	}
+	// Rescanning an evicted old work must not re-add pages or make it visible.
+	seedSelectionArtwork(t, s, 1001, 1, "safe", "non_ai", nil, 1)
+	var evictedPages, evictedVisible int
+	if err := s.db.QueryRowContext(ctx, `SELECT visible,(SELECT COUNT(*) FROM image_pages WHERE illust_id=1001) FROM artworks WHERE id=1001`).Scan(&evictedVisible, &evictedPages); err != nil || evictedVisible != 0 || evictedPages != 0 {
+		t.Fatalf("evicted work resurrected: visible=%d pages=%d err=%v", evictedVisible, evictedPages, err)
+	}
+
+	// All three operations appear under "trimmed" ordered newest-to-oldest: 1 (3000), 3 (2000), 2 (1000).
+	artists, total, _, _, _, err := s.ArtistLibraryPage(ctx, "", "", "trimmed", "", "", 1, 10)
+	if err != nil || total != 3 || len(artists) != 3 {
+		t.Fatalf("trimmed list: total=%d len=%d err=%v", total, len(artists), err)
+	}
+	gotOrder := []int64{artists[0].ID, artists[1].ID, artists[2].ID}
+	if want := []int64{1, 3, 2}; !reflect.DeepEqual(gotOrder, want) {
+		t.Fatalf("trimmed order=%v want %v", gotOrder, want)
+	}
+
+	// Restore brings artist 1's hidden old artworks back to visible and clears trimmed_at.
+	if _, err := s.RestoreLibraryArtistPages(ctx, 1); err != nil {
+		t.Fatalf("restore artist 1: %v", err)
+	}
+	artists, total, _, _, _, err = s.ArtistLibraryPage(ctx, "", "", "trimmed", "", "", 1, 10)
+	if err != nil || total != 2 || len(artists) != 2 || artists[0].ID != 3 || artists[1].ID != 2 {
+		t.Fatalf("after restore trimmed list: total=%d items=%+v err=%v", total, artists, err)
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT visible FROM artworks WHERE id=1001`).Scan(&evictedVisible); err != nil || evictedVisible != 1 {
+		t.Fatalf("restored work visible=%d err=%v", evictedVisible, err)
 	}
 }

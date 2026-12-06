@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/Untitled572/pixiv-curator/internal/domain"
 )
@@ -20,24 +21,24 @@ func (s *Store) TrimLibraryArtistPages(ctx context.Context, id, round int64) (in
 	}
 	defer tx.Rollback()
 
-	result, err := tx.ExecContext(ctx, `UPDATE library_cleanup_batch SET trimmed=1
-WHERE artist_id=? AND trimmed=0
-AND EXISTS(SELECT 1 FROM library_cleanup_state WHERE id=1 AND initialized=1 AND round=?)
-AND EXISTS(SELECT 1 FROM artists WHERE id=library_cleanup_batch.artist_id AND review_status='approved' AND collection_enabled=1)
-AND NOT EXISTS(SELECT 1 FROM jobs WHERE dedupe_key=? AND state IN ('pending','running','retry_wait','paused_auth'))`, id, round, fmt.Sprintf("artist-restore:%d", id))
+	var matched int
+	err = tx.QueryRowContext(ctx, `SELECT 1
+ FROM library_cleanup_batch b JOIN artists a ON a.id=b.artist_id
+ JOIN library_cleanup_state state ON state.id=1 AND state.initialized=1 AND state.round=?
+ WHERE b.artist_id=? AND b.kept=0
+ AND a.review_status='approved' AND a.collection_enabled=1
+ AND NOT EXISTS(SELECT 1 FROM jobs WHERE dedupe_key=? AND state IN ('pending','running','retry_wait','paused_auth'))`,
+		round, id, fmt.Sprintf("artist-restore:%d", id)).Scan(&matched)
+	if err == sql.ErrNoRows {
+		return 0, 0, domain.ErrConflict
+	}
 	if err != nil {
 		return 0, 0, err
-	}
-	if n, err := result.RowsAffected(); err != nil || n != 1 {
-		if err != nil {
-			return 0, 0, err
-		}
-		return 0, 0, domain.ErrConflict
 	}
 
 	var total, first int64
 	err = tx.QueryRowContext(ctx, `SELECT count(*),count(*) FILTER (WHERE p.page_index=0)
-FROM artworks w JOIN image_pages p ON p.illust_id=w.id WHERE w.artist_id=? AND w.kind<>'manga'`, id).Scan(&total, &first)
+FROM artworks w JOIN image_pages p ON p.illust_id=w.id WHERE w.artist_id=? AND w.kind<>'manga' AND w.visible=1`, id).Scan(&total, &first)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -49,7 +50,7 @@ FROM artworks w JOIN image_pages p ON p.illust_id=w.id WHERE w.artist_id=? AND w
 	_, err = tx.ExecContext(ctx, `WITH ranked AS (
  SELECT p.illust_id,p.page_index,
   row_number() OVER (PARTITION BY p.page_index=0 ORDER BY CASE WHEN p.page_index>0 THEN random() END) AS rank
- FROM artworks w JOIN image_pages p ON p.illust_id=w.id WHERE w.artist_id=? AND w.kind<>'manga'
+ FROM artworks w JOIN image_pages p ON p.illust_id=w.id WHERE w.artist_id=? AND w.kind<>'manga' AND w.visible=1
 ), keep AS (
  SELECT illust_id,page_index,(page_index=0 OR rank<=?) AS retained FROM ranked
 ), limits AS MATERIALIZED (
@@ -61,6 +62,12 @@ UPDATE artworks SET retained_page_indices=limits.page_indices FROM limits WHERE 
 		return 0, 0, err
 	}
 	if _, err = deleteExcludedArtistPages(ctx, tx, id, ""); err != nil {
+		return 0, 0, err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE library_cleanup_batch SET trimmed=1 WHERE artist_id=?`, id); err != nil {
+		return 0, 0, err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE artists SET trimmed_at=? WHERE id=?`, time.Now().UnixMilli(), id); err != nil {
 		return 0, 0, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -120,6 +127,11 @@ WHERE w.id=targets.illust_id`, id)
 	if err != nil {
 		return 0, err
 	}
+	if removed > 0 {
+		if _, err = tx.ExecContext(ctx, `UPDATE artists SET trimmed_at=? WHERE id=?`, time.Now().UnixMilli(), id); err != nil {
+			return 0, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
@@ -127,6 +139,74 @@ WHERE w.id=targets.illust_id`, id)
 		s.RequestSelectionSnapshotRefresh()
 	}
 	return removed, nil
+}
+
+// RemoveLibraryArtistOldArtworks keeps the newest 90% of visible non-manga
+// artworks for the review artist (at least 1) and hides/prunes the oldest 10%.
+func (s *Store) RemoveLibraryArtistOldArtworks(ctx context.Context, id, round int64) (int64, int64, int64, error) {
+	if id <= 0 || round <= 0 {
+		return 0, 0, 0, domain.ErrInvalid
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer tx.Rollback()
+
+	var matched int
+	err = tx.QueryRowContext(ctx, `SELECT 1
+ FROM library_cleanup_batch b JOIN artists a ON a.id=b.artist_id
+ JOIN library_cleanup_state state ON state.id=1 AND state.initialized=1 AND state.round=?
+ WHERE b.artist_id=? AND b.kept=0
+ AND a.review_status='approved' AND a.collection_enabled=1
+ AND NOT EXISTS(SELECT 1 FROM jobs WHERE dedupe_key=? AND state IN ('pending','running','retry_wait','paused_auth'))`,
+		round, id, fmt.Sprintf("artist-restore:%d", id)).Scan(&matched)
+	if err == sql.ErrNoRows {
+		return 0, 0, 0, domain.ErrConflict
+	}
+	if err != nil {
+		return 0, 0, 0, err
+	}
+
+	var total int64
+	err = tx.QueryRowContext(ctx, `SELECT COUNT(*)
+ FROM artworks w
+ WHERE w.artist_id=? AND w.kind<>'manga' AND w.visible=1
+ AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=w.id)`, id).Scan(&total)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if total < 2 {
+		return total, total, 0, nil
+	}
+	keep := max(int64(1), (total*9)/10)
+
+	_, err = tx.ExecContext(ctx, `WITH ranked AS (
+ SELECT w.id,
+  row_number() OVER (ORDER BY COALESCE(w.published_at,0) DESC, w.id DESC) AS rn
+ FROM artworks w
+ WHERE w.artist_id=? AND w.kind<>'manga' AND w.visible=1
+ AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=w.id)
+), drop_works AS MATERIALIZED (
+ SELECT id FROM ranked WHERE rn>?
+)
+UPDATE artworks SET retained_page_indices='[]', visible=0
+WHERE id IN (SELECT id FROM drop_works)`, id, keep)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	removedPages, err := deleteExcludedArtistPages(ctx, tx, id, "")
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE artists SET trimmed_at=? WHERE id=?`, time.Now().UnixMilli(), id); err != nil {
+		return 0, 0, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, 0, err
+	}
+	s.RequestSelectionSnapshotRefresh()
+	return total, keep, removedPages, nil
 }
 
 // History rows reference the exact page. Leave independent feedback and work
@@ -165,7 +245,9 @@ func (s *Store) RestoreLibraryArtistPages(ctx context.Context, id int64) (string
 	}
 	defer tx.Rollback()
 
-	result, err := tx.ExecContext(ctx, `UPDATE artworks SET retained_page_indices=NULL
+	result, err := tx.ExecContext(ctx, `UPDATE artworks
+SET visible=CASE WHEN retained_page_indices='[]' THEN 1 ELSE visible END,
+    retained_page_indices=NULL
 WHERE artist_id=? AND kind<>'manga' AND retained_page_indices IS NOT NULL
 AND EXISTS(SELECT 1 FROM artists WHERE id=artworks.artist_id AND review_status='approved' AND collection_enabled=1)`, id)
 	if err != nil {
@@ -177,6 +259,9 @@ AND EXISTS(SELECT 1 FROM artists WHERE id=artworks.artist_id AND review_status='
 	}
 	if n == 0 {
 		return "", domain.ErrConflict
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE artists SET trimmed_at=NULL WHERE id=?`, id); err != nil {
+		return "", err
 	}
 	payload, _ := json.Marshal(map[string]any{"artist_id": id, "phase": "history"})
 	jobID, err := enqueue(ctx, tx, "sync_artist", fmt.Sprintf("artist-restore:%d", id), payload)

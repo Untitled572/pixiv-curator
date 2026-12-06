@@ -32,8 +32,10 @@ const artistTagsCTEs = `, recent AS MATERIALIZED (
 
 const libraryArtistFilter = ` FROM artists a WHERE a.review_status IN ('approved','blocked')
  AND (?='' OR EXISTS(SELECT 1 FROM account_artists aa JOIN accounts ac ON ac.id=aa.account_id WHERE aa.artist_id=a.id AND aa.account_id=? AND ac.deleted=0))
- AND CASE ? WHEN '' THEN 1 WHEN 'trimmed' THEN EXISTS (
-   SELECT 1 FROM artworks w WHERE w.artist_id=a.id AND w.kind<>'manga' AND w.retained_page_indices IS NOT NULL
+ AND CASE ? WHEN '' THEN 1 WHEN 'trimmed' THEN (
+   a.trimmed_at IS NOT NULL OR EXISTS (
+     SELECT 1 FROM artworks w WHERE w.artist_id=a.id AND w.kind<>'manga' AND w.retained_page_indices IS NOT NULL
+   )
  ) ELSE a.collection_enabled=CAST(? AS INTEGER) END`
 
 // ArtistTagPage returns the legacy keyset page, including one extra row when present.
@@ -72,6 +74,9 @@ func (s *Store) ArtistLibraryPage(ctx context.Context, tag, accountID, collectio
 	sortExpr, direction := "a.id", "ASC"
 	switch order {
 	case "":
+		if collectionEnabled == "trimmed" {
+			sortExpr, direction = "COALESCE(a.trimmed_at, 0)", "DESC"
+		}
 	case "created_asc", "created_desc":
 		sortExpr = "a.created_at"
 	case "artworks_asc", "artworks_desc":

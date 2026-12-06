@@ -341,7 +341,7 @@
         const rejectLabel = node("label", "field-help library-review-reject");
         const reject = node("input"); reject.type = "checkbox"; rejectLabel.append(reject, document.createTextNode("不感兴趣")); actions.append(rejectLabel);
         let confirmTrim = false;
-        const trim = button(actions, item.trimmed ? "本轮已减半" : "减半收录", "button button-small library-trim-button", async () => {
+        const trim = button(actions, "减半收录", "button button-small library-trim-button", async () => {
           if (trim.disabled || libraryRemovalPending) return;
           if (!confirmTrim) {
             confirmTrim = true;
@@ -373,7 +373,8 @@
             if (refresh) await loadLibraryReview();
           }
         });
-        trim.disabled = item.trimmed || Number(item.summary?.pages || 0) < 2;
+        trim.disabled = Number(item.summary?.pages || 0) < 2;
+        trim.title = "每次随机减半次页收录，保留全部作品首页（可多次点击）";
         let confirmRemoveLastPages = false;
         const removeLastPages = button(actions, "去掉末页", "button button-small library-trim-button", async () => {
           if (removeLastPages.disabled || libraryRemovalPending) return;
@@ -406,6 +407,41 @@
           }
         });
         removeLastPages.title = "清理该画师当前仍有多页的插画的最后一页（可多次点击，每件至少保留 1 页）";
+        let confirmRemoveOld = false;
+        const removeOld = button(actions, "去除旧图", "button button-small library-trim-button", async () => {
+          if (removeOld.disabled || libraryRemovalPending) return;
+          if (!confirmRemoveOld) {
+            confirmRemoveOld = true;
+            removeOld.textContent = "确认去除旧图?";
+            return;
+          }
+          confirmRemoveOld = false;
+          libraryRemovalPending = true;
+          trigger.disabled = true;
+          list.inert = true;
+          removeOld.textContent = "处理中…";
+          let refresh = false;
+          try {
+            const pruned = await api(`/admin/api/library/artists/${encodeURIComponent(id)}/remove-old-artworks`, {
+              method: "POST", body: JSON.stringify({ round: result.round })
+            });
+            refresh = true;
+            showMessage(pruned.removed > 0
+              ? `已去除最早的 ${pruned.removed} 件作品（${pruned.removed_pages} 页），保留最新 ${pruned.after} 件。`
+              : "当前作品数已达到最少保留 1 件的下限。");
+          } catch (error) {
+            refresh = error.message === "CONFLICT";
+            report(error, "去除旧图");
+          } finally {
+            libraryRemovalPending = false;
+            trigger.disabled = false;
+            list.inert = false;
+            removeOld.textContent = "去除旧图";
+            if (refresh) await loadLibraryReview();
+          }
+        });
+        removeOld.disabled = Number(item.summary?.artworks || 0) < 2;
+        removeOld.title = "保留从新到旧 90% 的作品，丢弃最早的 10%（可多次点击，至少保留 1 件）";
         button(actions, "移出图库", "button button-danger button-small", async (event) => {
           const remove = event.currentTarget;
           if (remove.disabled || libraryRemovalPending) return;
