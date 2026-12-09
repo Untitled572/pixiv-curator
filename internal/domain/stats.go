@@ -16,6 +16,7 @@ type CatalogStats struct {
 	BlockedArtists          int64   `json:"blocked_artists"`
 	CollectingArtists       int64   `json:"collecting_artists"`
 	Artworks                int64   `json:"artworks"`
+	TotalArtworks           int64   `json:"total_artworks"`
 	ImagePages              int64   `json:"image_pages"`
 	LandscapePages          int64   `json:"landscape_pages"`
 	PortraitPages           int64   `json:"portrait_pages"`

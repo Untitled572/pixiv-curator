@@ -97,3 +97,29 @@ func TestRefreshCatalogStatsPreparesCleanReadPath(t *testing.T) {
 		t.Fatalf("stats=%+v err=%v", stats, err)
 	}
 }
+
+func TestCatalogStatsExcludesHiddenOldArtworksFromVisibleAndIndexedCounts(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	seedEligibleArtist(t, s, 71, "approved")
+	for id := int64(7101); id <= 7110; id++ {
+		seedSelectionArtwork(t, s, id, 71, "safe", "non_ai", nil, 1)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE artworks SET published_at=id WHERE artist_id=71`); err != nil {
+		t.Fatal(err)
+	}
+	round, _, _, err := s.LibraryCleanupReview(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before, after, _, err := s.RemoveLibraryArtistOldArtworks(ctx, 71, round); err != nil || before != 10 || after != 9 {
+		t.Fatalf("RemoveLibraryArtistOldArtworks: before=%d after=%d err=%v", before, after, err)
+	}
+	stats, err := s.CatalogStats(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Artworks != 9 || stats.TotalArtworks != 10 || stats.IndexedPages != 9 || stats.ImagePages != 9 {
+		t.Fatalf("stats=%+v, want artworks=9 total_artworks=10 indexed=9 image_pages=9", stats)
+	}
+}

@@ -202,7 +202,7 @@ func TestCleanupBatchPersistsAndUsesAdaptiveCooldown(t *testing.T) {
 	if err = s.db.QueryRow(`SELECT until_round,min_at,max_at FROM library_cleanup_skip WHERE artist_id=?`, id).Scan(&until, &minAt, &maxAt); err != nil {
 		t.Fatal(err)
 	}
-	if until != round+30 || maxAt-minAt != int64((120*24*time.Hour)/time.Millisecond) {
+	if until != round+15 || maxAt-minAt != int64((31*24*time.Hour)/time.Millisecond) {
 		t.Fatalf("cooldown: %d %d %d", until, minAt, maxAt)
 	}
 }

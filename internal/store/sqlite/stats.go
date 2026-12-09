@@ -123,12 +123,12 @@ func readCatalogStats(ctx context.Context, db interface {
 	stats.CollectingArtists = overview.CollectingArtists
 	var knownSizes int64
 	err = db.QueryRowContext(ctx, `SELECT
-	 COALESCE(SUM(artworks),0),COALESCE(SUM(pages),0),COALESCE(SUM(adult),0),
+	 COALESCE(SUM(artworks),0),COALESCE(SUM(total_artworks),0),COALESCE(SUM(pages),0),COALESCE(SUM(adult),0),
 	 COALESCE(SUM(indexed),0),COALESCE(SUM(unavailable),0),COALESCE(SUM(known_size),0),
 	 COALESCE(SUM(landscape),0),COALESCE(SUM(portrait),0),
 	 COALESCE(SUM(unknown_rating),0),COALESCE(SUM(unknown_ai),0),COALESCE(SUM(eligible),0)
 	 FROM catalog_artist_stats`).Scan(
-		&stats.Artworks, &stats.ImagePages, &stats.R18ImagePages, &stats.IndexedPages,
+		&stats.Artworks, &stats.TotalArtworks, &stats.ImagePages, &stats.R18ImagePages, &stats.IndexedPages,
 		&stats.UnavailablePages, &knownSizes, &stats.LandscapePages, &stats.PortraitPages,
 		&stats.UnknownRatingArtworks, &stats.UnknownAIArtworks, &stats.EligibleImagePages,
 	)
@@ -164,12 +164,15 @@ func refreshCatalogArtistStats(ctx context.Context, tx *sql.Tx) error {
 	  SELECT ar.id FROM artists ar LEFT JOIN catalog_artist_stats st ON st.artist_id=ar.id
 	  WHERE st.artist_id IS NULL OR st.dirty=1 OR st.rules<>?
 	 )
-	 INSERT OR REPLACE INTO catalog_artist_stats
+	 INSERT OR REPLACE INTO catalog_artist_stats(
+	  artist_id,rules,dirty,artworks,pages,adult,indexed,unavailable,known_size,
+	  landscape,portrait,unknown_rating,unknown_ai,eligible,total_artworks
+	 )
 	 SELECT c.id,?,0,
-	  (SELECT COUNT(*) FROM artworks a WHERE a.artist_id=c.id AND a.kind<>'manga'),
+	  (SELECT COUNT(*) FROM artworks a WHERE a.artist_id=c.id AND a.kind<>'manga' AND a.visible=1),
 	  COUNT(p.illust_id),
 	  COUNT(p.illust_id) FILTER (WHERE a.rating IN ('r18','r18g')),
-	  COUNT(*) FILTER (WHERE p.media_state='indexed'),
+	  COUNT(*) FILTER (WHERE a.visible=1 AND p.media_state='indexed'),
 	  COUNT(*) FILTER (WHERE p.media_state='unavailable'),
 	  COUNT(*) FILTER (WHERE p.width>0 AND p.height>0),
 	  COUNT(*) FILTER (WHERE p.width>0 AND p.height>0 AND p.width*10>p.height*11),
@@ -178,7 +181,8 @@ func refreshCatalogArtistStats(ctx context.Context, tx *sql.Tx) error {
 	  (SELECT COUNT(*) FROM artworks a WHERE a.artist_id=c.id AND a.kind<>'manga' AND a.ai_status='unknown'),
 	  (SELECT COUNT(*) FROM artworks a INDEXED BY artworks_artist
 	   CROSS JOIN image_pages p ON p.illust_id=a.id
-	   JOIN artists ar ON ar.id=c.id WHERE a.artist_id=c.id AND `+where+`)
+	   JOIN artists ar ON ar.id=c.id WHERE a.artist_id=c.id AND `+where+`),
+	  (SELECT COUNT(*) FROM artworks a WHERE a.artist_id=c.id AND a.kind<>'manga')
 	 FROM changed c
 	 LEFT JOIN artworks a INDEXED BY artworks_artist ON a.artist_id=c.id AND a.kind<>'manga'
 	 LEFT JOIN image_pages p ON p.illust_id=a.id

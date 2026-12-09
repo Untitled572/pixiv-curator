@@ -241,3 +241,41 @@ func TestCleanupPrioritizesArtistsWithMostlyTwoOrThreeRecentPages(t *testing.T) 
 		}
 	}
 }
+
+func TestCleanupFallbackSamplesOldestCooledWhenPoolEmpty(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	now := time.Now().UnixMilli()
+	day := int64((24 * time.Hour) / time.Millisecond)
+
+	// Artists 1..3 cooled 2..4 days ago (still before min_at, eligible for fallback oldest-first).
+	// Artist 4 cooled 1 hour ago (excluded from immediate fallback).
+	// Artist 5 newly enabled 1 hour ago (excluded by 3-day grace period).
+	for id := int64(1); id <= 5; id++ {
+		seedEligibleArtist(t, s, id, "approved")
+		seedSelectionArtwork(t, s, id*100+1, id, "safe", "non_ai", nil, 1)
+	}
+	for id := int64(1); id <= 3; id++ {
+		started := now - (id+1)*day
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO library_cleanup_skip(artist_id,until_round,started_at,min_at,max_at) VALUES(?,100,?,?,?)`, id, started, now+5*day, now+14*day); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO library_cleanup_skip(artist_id,until_round,started_at,min_at,max_at) VALUES(4,100,?,?,?)`, now-day/24, now+5*day, now+14*day); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE artists SET cleanup_enabled_at=? WHERE id=5`, now-day/24); err != nil {
+		t.Fatal(err)
+	}
+
+	_, items, _, err := s.LibraryCleanupReview(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("fallback items=%d want 3: %+v", len(items), items)
+	}
+	if items[0].Artist.ID != 3 || items[1].Artist.ID != 2 || items[2].Artist.ID != 1 {
+		t.Fatalf("expected oldest-cooled order [3,2,1], got [%d,%d,%d]", items[0].Artist.ID, items[1].Artist.ID, items[2].Artist.ID)
+	}
+}

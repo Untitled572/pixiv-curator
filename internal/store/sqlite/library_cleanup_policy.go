@@ -256,6 +256,45 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 			return err
 		}
 	}
+	if len(bases) == 0 {
+		// Fallback when every artist is still on cooldown: pick up to 6 oldest-cooled
+		// artists that are past the 3-day new-artist grace period and cooled at least 24h.
+		fallbackRows, err := tx.QueryContext(ctx, `SELECT ar.id
+ FROM artists ar
+ LEFT JOIN library_cleanup_skip s ON s.artist_id=ar.id
+ WHERE ar.review_status='approved' AND ar.collection_enabled=1
+   AND (ar.cleanup_enabled_at IS NULL OR ar.cleanup_enabled_at<=?)
+   AND (s.started_at IS NULL OR s.started_at<=?)
+ ORDER BY COALESCE(s.started_at,0) ASC, COALESCE(s.last_batch_round,0) ASC, ar.id ASC
+ LIMIT 6`, now-3*day, now-day)
+		if err != nil {
+			return err
+		}
+		fallbackIDs := make([]int64, 0, 6)
+		for fallbackRows.Next() {
+			var id int64
+			if err = fallbackRows.Scan(&id); err != nil {
+				fallbackRows.Close()
+				return err
+			}
+			fallbackIDs = append(fallbackIDs, id)
+		}
+		err = fallbackRows.Err()
+		fallbackRows.Close()
+		if err != nil {
+			return err
+		}
+		for i, id := range fallbackIDs {
+			_, err = tx.ExecContext(ctx, `INSERT INTO library_cleanup_batch(artist_id,position,slot_type,audit_reason,trigger_ai_id) VALUES(?,?,'routine','routine',NULL)`, id, i+1)
+			if err != nil {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, `INSERT INTO library_cleanup_skip(artist_id,until_round,last_batch_round) VALUES(?,0,?) ON CONFLICT(artist_id) DO UPDATE SET last_batch_round=excluded.last_batch_round`, id, round)
+			if err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 func startCleanupCooldown(ctx context.Context, tx *sql.Tx, id, round int64, kept bool) error {
@@ -264,11 +303,11 @@ func startCleanupCooldown(ctx context.Context, tx *sql.Tx, id, round int64, kept
 		return err
 	}
 	r := max(int64(1), count/6)
-	rounds := max(int64(10), min(int64(35), r/4))
-	minDays, maxDays := int64(14), int64(60)
+	rounds := max(int64(5), min(int64(15), r/6))
+	minDays, maxDays := int64(3), int64(14)
 	if kept {
-		rounds = max(int64(30), min(int64(100), 3*r/4))
-		minDays, maxDays = 60, 180
+		rounds = max(int64(15), min(int64(50), r/2))
+		minDays, maxDays = 14, 45
 	}
 	now := time.Now().UnixMilli()
 	day := int64((24 * time.Hour) / time.Millisecond)

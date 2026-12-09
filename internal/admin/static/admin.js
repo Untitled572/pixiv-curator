@@ -1245,10 +1245,10 @@
     const ratio = (count, denominator) => denominator > 0 ? (count / denominator * 100).toFixed(1) + "%" : "—";
     const metrics = [
       ["image_pages", "全部图片", "按作品分页计数，包含历史记录"],
-      ["artworks", "全部作品", "一个作品可包含多张图片"],
+      ["artworks", "全部作品", hasTotals ? `总计 ${Number(result.total_artworks ?? result.artworks ?? 0).toLocaleString()} 件（含已去除旧图）` : ""],
       ["library_artists", "图库画师", "已收录与已屏蔽画师"],
       ["accounts", "Pixiv 账号", "当前未删除的账号"],
-      ["indexed_pages", "已索引图片", "不等同于符合当前供图规则"],
+      ["indexed_pages", "已索引图片", "不含已去除旧图，不等同于符合当前供图规则"],
       ["unavailable_pages", "不可用图片", "已记录失效或不可用"],
       ["collecting_artists", "启用采集", "持续更新目录的画师"],
       ["blocked_artists", "已屏蔽画师", "始终排除公开供图"],
