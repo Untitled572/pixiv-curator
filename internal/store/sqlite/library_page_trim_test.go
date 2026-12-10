@@ -218,3 +218,58 @@ func TestRemoveLibraryArtistOldArtworksAndTrimmedOrdering(t *testing.T) {
 		t.Fatalf("restored work visible=%d err=%v", evictedVisible, err)
 	}
 }
+
+func TestTrimAndOldArtworkPruningClearDislikesOnRemovedPages(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	seedEligibleArtist(t, s, 1, "approved")
+	seedEligibleArtist(t, s, 2, "approved")
+
+	// Artist 1: 10 works; oldest work 101 has both page dislike and artwork_preferences dislike, newest work 110 has page dislike.
+	for id := int64(101); id <= 110; id++ {
+		seedSelectionArtwork(t, s, id, 1, "safe", "non_ai", nil, 1)
+	}
+	// Artist 2: 2 works with 2 pages each; secondary pages have dislike, first page has like.
+	for id := int64(201); id <= 202; id++ {
+		seedSelectionArtwork(t, s, id, 2, "safe", "non_ai", nil, 2)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE artworks SET published_at=id;
+INSERT INTO image_feedback VALUES (101,0,'dislike',10),(110,0,'dislike',10),(201,0,'like',10),(201,1,'dislike',10),(202,1,'dislike',10);
+INSERT INTO artwork_preferences VALUES (101,'dislike',10);`); err != nil {
+		t.Fatal(err)
+	}
+
+	round, _, _, err := s.LibraryCleanupReview(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Old-artwork pruning drops work 101 and must clear its dislikes while retaining work 110's dislike.
+	if before, after, _, err := s.RemoveLibraryArtistOldArtworks(ctx, 1, round); err != nil || before != 10 || after != 9 {
+		t.Fatalf("RemoveLibraryArtistOldArtworks: before=%d after=%d err=%v", before, after, err)
+	}
+	var oldFeedback, oldPref, keptFeedback int
+	if err := s.db.QueryRowContext(ctx, `SELECT
+	 (SELECT COUNT(*) FROM image_feedback WHERE illust_id=101 AND value='dislike'),
+	 (SELECT COUNT(*) FROM artwork_preferences WHERE illust_id=101 AND value='dislike'),
+	 (SELECT COUNT(*) FROM image_feedback WHERE illust_id=110 AND value='dislike')`).Scan(&oldFeedback, &oldPref, &keptFeedback); err != nil {
+		t.Fatal(err)
+	}
+	if oldFeedback != 0 || oldPref != 0 || keptFeedback != 1 {
+		t.Fatalf("old-artwork dislikes: oldFeedback=%d oldPref=%d keptFeedback=%d", oldFeedback, oldPref, keptFeedback)
+	}
+
+	// Trim artist 2 down to first pages (4 -> 2) and verify dislikes on removed secondary pages are cleared while first-page like stays.
+	if before, after, err := s.TrimLibraryArtistPages(ctx, 2, round); err != nil || before != 4 || after != 2 {
+		t.Fatalf("TrimLibraryArtistPages: before=%d after=%d err=%v", before, after, err)
+	}
+	var remainingDislikes, remainingLikes int
+	if err := s.db.QueryRowContext(ctx, `SELECT
+	 (SELECT COUNT(*) FROM image_feedback WHERE illust_id IN (201,202) AND value='dislike'),
+	 (SELECT COUNT(*) FROM image_feedback WHERE illust_id=201 AND page_index=0 AND value='like')`).Scan(&remainingDislikes, &remainingLikes); err != nil {
+		t.Fatal(err)
+	}
+	if remainingDislikes != 0 || remainingLikes != 1 {
+		t.Fatalf("trim feedback: remainingDislikes=%d remainingLikes=%d", remainingDislikes, remainingLikes)
+	}
+}

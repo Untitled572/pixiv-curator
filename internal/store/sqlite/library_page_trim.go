@@ -61,7 +61,7 @@ UPDATE artworks SET retained_page_indices=limits.page_indices FROM limits WHERE 
 	if err != nil {
 		return 0, 0, err
 	}
-	if _, err = deleteExcludedArtistPages(ctx, tx, id, ""); err != nil {
+	if _, err = deleteExcludedArtistPages(ctx, tx, id, "", true); err != nil {
 		return 0, 0, err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE library_cleanup_batch SET trimmed=1 WHERE artist_id=?`, id); err != nil {
@@ -73,6 +73,7 @@ UPDATE artworks SET retained_page_indices=limits.page_indices FROM limits WHERE 
 	if err := tx.Commit(); err != nil {
 		return 0, 0, err
 	}
+	s.stratifiedFeedbackTags.Store(nil)
 	s.RequestSelectionSnapshotRefresh()
 	return total, target, nil
 }
@@ -123,7 +124,7 @@ WHERE w.id=targets.illust_id`, id)
 	if err != nil {
 		return 0, err
 	}
-	removed, err := deleteExcludedArtistPages(ctx, tx, id, "")
+	removed, err := deleteExcludedArtistPages(ctx, tx, id, "", false)
 	if err != nil {
 		return 0, err
 	}
@@ -195,8 +196,13 @@ WHERE id IN (SELECT id FROM drop_works)`, id, keep)
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	removedPages, err := deleteExcludedArtistPages(ctx, tx, id, "")
+	removedPages, err := deleteExcludedArtistPages(ctx, tx, id, "", true)
 	if err != nil {
+		return 0, 0, 0, err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM artwork_preferences
+ WHERE value='dislike'
+ AND illust_id IN (SELECT id FROM artworks WHERE artist_id=? AND kind<>'manga' AND visible=0 AND retained_page_indices='[]')`, id); err != nil {
 		return 0, 0, 0, err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE artists SET trimmed_at=? WHERE id=?`, time.Now().UnixMilli(), id); err != nil {
@@ -205,13 +211,15 @@ WHERE id IN (SELECT id FROM drop_works)`, id, keep)
 	if err := tx.Commit(); err != nil {
 		return 0, 0, 0, err
 	}
+	s.stratifiedFeedbackTags.Store(nil)
 	s.RequestSelectionSnapshotRefresh()
 	return total, keep, removedPages, nil
 }
 
-// History rows reference the exact page. Leave independent feedback and work
-// metadata in the catalog while removing references that need the old page.
-func deleteExcludedArtistPages(ctx context.Context, tx *sql.Tx, artistID int64, lastPageScope string) (int64, error) {
+// History rows reference the exact page. When clearDislikes is true (trim or
+// old-artwork pruning), dislike feedback on removed pages is also cleared so
+// pruned pages no longer penalize the artist or selection weights.
+func deleteExcludedArtistPages(ctx context.Context, tx *sql.Tx, artistID int64, lastPageScope string, clearDislikes bool) (int64, error) {
 	if lastPageScope != "" {
 		lastPageScope = " AND p.page_index=w.page_count-1 AND " + lastPageScope
 	}
@@ -221,6 +229,11 @@ func deleteExcludedArtistPages(ctx context.Context, tx *sql.Tx, artistID int64, 
  ` + lastPageScope + `
  AND p.page_index NOT IN (SELECT value FROM json_each(w.retained_page_indices))
 )`
+	if clearDislikes {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM image_feedback WHERE value='dislike' AND `+pruned, artistID); err != nil {
+			return 0, err
+		}
+	}
 	for _, table := range []string{"selection_history", "distribution_history"} {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE `+pruned, artistID); err != nil {
 			return 0, err
