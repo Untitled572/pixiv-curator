@@ -218,14 +218,13 @@ func (s *Store) rebuildSelectionSnapshotWith(ctx context.Context, reader *sql.DB
 	if current := s.selectionSnapshot.Load(); current != nil && current.revision == revision {
 		return
 	}
-	// Ordering by artist_id, a.id lets us pack artists, works, and pages in a single linear pass
-	// without allocating per-work or per-artist maps.
+	// Driving from artists_review -> artworks_artist -> image_pages naturally emits
+	// rows grouped contiguously by artist_id and artwork id without a temp B-tree sort.
 	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.artist_id,p.page_index,p.width,p.height,a.created_at,a.bookmarks,a.views,a.rating,a.ai_status
  FROM artists ar
- JOIN artworks a INDEXED BY artworks_artist ON a.artist_id=ar.id
- JOIN image_pages p ON p.illust_id=a.id
- WHERE ar.review_status='approved' AND ar.collection_enabled=1 AND a.visible=1 AND a.metadata_state='complete' AND a.kind='illust' AND p.media_state='indexed'
- ORDER BY a.artist_id, a.id, p.page_index`)
+ CROSS JOIN artworks a INDEXED BY artworks_artist ON a.artist_id=ar.id
+ CROSS JOIN image_pages p ON p.illust_id=a.id
+ WHERE ar.review_status='approved' AND ar.collection_enabled=1 AND a.visible=1 AND a.metadata_state='complete' AND a.kind='illust' AND p.media_state='indexed'`)
 	if err != nil {
 		return
 	}

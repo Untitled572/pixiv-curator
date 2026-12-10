@@ -406,7 +406,7 @@ func loadStratifiedFeedback(ctx context.Context, tx *sql.Tx) (map[int64]*tagVote
 	if err = rows.Err(); err != nil {
 		return nil, nil, err
 	}
-	rows, err = tx.QueryContext(ctx, `SELECT a.artist_id,SUM(CASE f.value WHEN 'like' THEN 1 ELSE 0 END),SUM(CASE f.value WHEN 'dislike' THEN 1 ELSE 0 END) FROM image_feedback f JOIN artworks a ON a.id=f.illust_id WHERE a.kind<>'manga' GROUP BY a.artist_id`)
+	rows, err = tx.QueryContext(ctx, `SELECT a.artist_id,SUM(CASE f.value WHEN 'like' THEN 1 ELSE 0 END),SUM(CASE f.value WHEN 'dislike' THEN 1 ELSE 0 END) FROM image_feedback f CROSS JOIN artworks a ON a.id=f.illust_id WHERE a.kind<>'manga' GROUP BY a.artist_id`)
 	if err != nil {
 		return nil, nil, err
 	}
