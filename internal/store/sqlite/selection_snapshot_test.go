@@ -19,7 +19,7 @@ func TestSelectionSnapshotViewsAndAtomicReplacement(t *testing.T) {
 	}
 	s.rebuildSelectionSnapshot(ctx)
 	old := s.selectionSnapshot.Load()
-	if old == nil || len(old.views["any"][8401][8402]) != 1 || len(old.views["landscape"][8401][8402]) != 1 || len(old.views["portrait"][8401][8402]) != 0 {
+	if old == nil || old.countPages("any", 8401, 8402) != 1 || old.countPages("landscape", 8401, 8402) != 1 || old.countPages("portrait", 8401, 8402) != 0 {
 		t.Fatal("wrong initial views")
 	}
 	if _, err := s.db.ExecContext(ctx, `UPDATE image_pages SET width=900,height=1600 WHERE illust_id=8402`); err != nil {
@@ -27,10 +27,10 @@ func TestSelectionSnapshotViewsAndAtomicReplacement(t *testing.T) {
 	}
 	s.rebuildSelectionSnapshot(ctx)
 	current := s.selectionSnapshot.Load()
-	if current == old || len(current.views["portrait"][8401][8402]) != 1 || len(current.views["landscape"][8401][8402]) != 0 {
+	if current == old || current.countPages("portrait", 8401, 8402) != 1 || current.countPages("landscape", 8401, 8402) != 0 {
 		t.Fatal("new view not published")
 	}
-	if len(old.views["landscape"][8401][8402]) != 1 {
+	if old.countPages("landscape", 8401, 8402) != 1 {
 		t.Fatal("published snapshot was mutated")
 	}
 }

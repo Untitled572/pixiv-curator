@@ -56,7 +56,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	q.Add("_pragma", "busy_timeout(5000)")
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "synchronous(NORMAL)")
-	q.Add("_pragma", "cache_size(-32768)")
+	q.Add("_pragma", "cache_size(-16384)")
 	q.Add("_pragma", "temp_store(MEMORY)")
 	u.RawQuery = q.Encode()
 	db, err := sql.Open("sqlite", u.String())
@@ -71,7 +71,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		"_pragma": {
 			"busy_timeout(5000)",
 			"query_only(1)",
-			"cache_size(-16384)",
+			"cache_size(-8192)",
 			"temp_store(MEMORY)",
 		},
 	}
@@ -92,8 +92,8 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		db.Close()
 		return nil, err
 	}
-	s.adminReadDB.SetMaxOpenConns(4)
-	s.adminReadDB.SetMaxIdleConns(2)
+	s.adminReadDB.SetMaxOpenConns(2)
+	s.adminReadDB.SetMaxIdleConns(1)
 	return s, nil
 }
 
