@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"reflect"
 	"testing"
 
@@ -131,5 +132,42 @@ func TestSnapshotCommonCandidatesEqualSQL(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("snapshot=%v SQL=%v", got, want)
+	}
+}
+
+func TestLargeSnapshotReusesRecentSnapshotAndFiltersBlockedArtist(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	seedEligibleArtist(t, s, 8701, "approved")
+	seedEligibleArtist(t, s, 8702, "approved")
+	for id := int64(87001); id <= 87100; id++ {
+		seedSelectionArtwork(t, s, id, 8701, "safe", "non_ai", nil, 1)
+	}
+	seedSelectionArtwork(t, s, 87201, 8702, "safe", "non_ai", nil, 1)
+	s.rebuildSelectionSnapshot(ctx)
+
+	// Block artist 8702, bumping selection_catalog_revision without rebuilding snapshot.
+	if _, err := s.db.ExecContext(ctx, `UPDATE artists SET review_status='blocked' WHERE id=8702`); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := s.adminReadDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	rules := domain.DefaultRules()
+	where, args, err := selectionWhere(rules, 0, "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	works, ok, err := s.snapshotEligibleWorks(ctx, tx, rules, where, args, 0, "", nil)
+	if err != nil || !ok {
+		t.Fatalf("expected large recent snapshot hit: ok=%v err=%v", ok, err)
+	}
+	if _, leaked := works[87201]; leaked {
+		t.Fatal("blocked artist work leaked from reused snapshot")
+	}
+	if len(works) != 100 {
+		t.Fatalf("works=%d want 100", len(works))
 	}
 }

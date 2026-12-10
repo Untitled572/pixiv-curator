@@ -7,6 +7,8 @@ import (
 	"math/rand/v2"
 	"slices"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Untitled572/pixiv-curator/internal/domain"
@@ -16,7 +18,6 @@ type stratifiedWork struct {
 	id, artist, created int64
 	bookmarks, views    sql.NullInt64
 	pages               []int
-	tags                []int64
 	multiplier          float64
 }
 type stratifiedArtist struct {
@@ -25,24 +26,40 @@ type stratifiedArtist struct {
 	weight float64
 }
 type tagVote struct{ likes, dislikes, documents float64 }
-type feedbackWorkTag struct{ workID, tagID int64 }
 type feedbackTagSnapshot struct {
-	tagIDs    []int64
-	items     []feedbackWorkTag
-	expiresAt time.Time
+	voteKey     string
+	multipliers map[int64]float64
+	expiresAt   time.Time
 }
 
-// Tag associations only affect soft weights. Vote values and hard exclusions
-// still come from the current transaction, and changed vote tags miss the cache.
-func (s *Store) feedbackTagsForSelection(ctx context.Context, tx *sql.Tx, votes map[int64]*tagVote) ([]feedbackWorkTag, error) {
+func voteSignature(votes map[int64]*tagVote) string {
 	ids := make([]int64, 0, len(votes))
 	for id := range votes {
 		ids = append(ids, id)
 	}
 	slices.Sort(ids)
+	var b strings.Builder
+	b.Grow(len(ids) * 16)
+	for _, id := range ids {
+		v := votes[id]
+		b.WriteString(strconv.FormatInt(id, 10))
+		b.WriteByte(':')
+		b.WriteString(strconv.FormatInt(int64(v.likes), 10))
+		b.WriteByte(':')
+		b.WriteString(strconv.FormatInt(int64(v.dislikes), 10))
+		b.WriteByte(';')
+	}
+	return b.String()
+}
+
+// feedbackMultipliersForSelection precomputes and caches per-artwork tag bias
+// multipliers so each /random call does an O(1) map lookup instead of scanning
+// hundreds of thousands of artwork_tags rows on every request.
+func (s *Store) feedbackMultipliersForSelection(ctx context.Context, tx *sql.Tx, votes map[int64]*tagVote, workCount int) (map[int64]float64, error) {
+	sig := voteSignature(votes)
 	now := time.Now()
-	if cached := s.stratifiedFeedbackTags.Load(); cached != nil && now.Before(cached.expiresAt) && slices.Equal(cached.tagIDs, ids) {
-		return cached.items, nil
+	if cached := s.stratifiedFeedbackTags.Load(); cached != nil && now.Before(cached.expiresAt) && cached.voteKey == sig {
+		return cached.multipliers, nil
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT at.illust_id,at.tag_id FROM artwork_tags at
 		WHERE at.tag_id IN (SELECT DISTINCT v.tag_id FROM image_feedback f CROSS JOIN artwork_tags v ON v.illust_id=f.illust_id)`)
@@ -50,19 +67,55 @@ func (s *Store) feedbackTagsForSelection(ctx context.Context, tx *sql.Tx, votes 
 		return nil, err
 	}
 	defer rows.Close()
-	var items []feedbackWorkTag
+	docCounts := make(map[int64]float64, len(votes))
+	type pair struct{ workID, tagID int64 }
+	pairs := make([]pair, 0, 1024)
 	for rows.Next() {
-		var item feedbackWorkTag
-		if err = rows.Scan(&item.workID, &item.tagID); err != nil {
+		var p pair
+		if err = rows.Scan(&p.workID, &p.tagID); err != nil {
 			return nil, err
 		}
-		items = append(items, item)
+		if _, ok := votes[p.tagID]; !ok {
+			continue
+		}
+		docCounts[p.tagID]++
+		pairs = append(pairs, p)
 	}
 	if err = rows.Err(); err != nil {
 		return nil, err
 	}
-	s.stratifiedFeedbackTags.Store(&feedbackTagSnapshot{tagIDs: ids, items: items, expiresAt: now.Add(30 * time.Second)})
-	return items, nil
+	totalDocs := float64(max(1, workCount))
+	type accum struct{ bias, norm float64 }
+	acc := make(map[int64]accum, len(pairs)/4+1)
+	idfByTag := make(map[int64]float64, len(votes))
+	biasByTag := make(map[int64]float64, len(votes))
+	for tagID, v := range votes {
+		n := v.likes + v.dislikes
+		idf := math.Log(1 + totalDocs/(1+docCounts[tagID]))
+		idfByTag[tagID] = idf
+		biasByTag[tagID] = idf * ((v.likes - v.dislikes) / (n + 30))
+	}
+	for _, p := range pairs {
+		cur := acc[p.workID]
+		cur.bias += biasByTag[p.tagID]
+		cur.norm += idfByTag[p.tagID]
+		acc[p.workID] = cur
+	}
+	multipliers := make(map[int64]float64, len(acc))
+	for workID, a := range acc {
+		if a.norm > 0 {
+			m := math.Max(.75, math.Min(1.35, math.Exp(.35*a.bias/a.norm)))
+			if math.Abs(m-1) > 1e-6 {
+				multipliers[workID] = m
+			}
+		}
+	}
+	s.stratifiedFeedbackTags.Store(&feedbackTagSnapshot{
+		voteKey:     sig,
+		multipliers: multipliers,
+		expiresAt:   now.Add(5 * time.Minute),
+	})
+	return multipliers, nil
 }
 
 // chooseStratified samples artist, artwork and page separately. Work multipliers
@@ -157,16 +210,11 @@ func (s *Store) chooseStratified(ctx context.Context, tx *sql.Tx, rules domain.S
 	if err = rows.Err(); err != nil {
 		return selectionPage{}, err
 	}
+	var tagMultipliers map[int64]float64
 	if len(votes) > 0 {
-		tags, err := s.feedbackTagsForSelection(ctx, tx, votes)
+		tagMultipliers, err = s.feedbackMultipliersForSelection(ctx, tx, votes, len(works))
 		if err != nil {
 			return selectionPage{}, err
-		}
-		for _, tag := range tags {
-			if w := works[tag.workID]; w != nil {
-				w.tags = append(w.tags, tag.tagID)
-				votes[tag.tagID].documents++
-			}
 		}
 	}
 	now := time.Now()
@@ -225,17 +273,8 @@ func (s *Store) chooseStratified(ctx context.Context, tx *sql.Tx, rules domain.S
 		}
 	}
 	for _, w := range works {
-		var bias, norm float64
-		for _, tag := range w.tags {
-			if v := votes[tag]; v != nil {
-				n := v.likes + v.dislikes
-				idf := math.Log(1 + float64(len(works))/(1+v.documents))
-				bias += idf * ((v.likes - v.dislikes) / (n + 30))
-				norm += idf
-			}
-		}
-		if norm > 0 {
-			w.multiplier = math.Max(.75, math.Min(1.35, math.Exp(.35*bias/norm)))
+		if m := tagMultipliers[w.id]; m > 0 {
+			w.multiplier = m
 		}
 		if rules.Strategy == "popular" && median > 0 && w.views.Valid && w.views.Int64 > 0 && w.bookmarks.Valid && w.bookmarks.Int64 >= 0 {
 			rate := (float64(w.bookmarks.Int64) + median*1000) / (float64(w.views.Int64) + 1000)
@@ -282,12 +321,14 @@ func (s *Store) chooseStratified(ctx context.Context, tx *sql.Tx, rules domain.S
 			return rows[0], nil
 		}
 		work := works[picked.page.IllustID]
-		for i, page := range work.pages {
-			if page == picked.page.PageIndex {
-				work.pages = append(work.pages[:i], work.pages[i+1:]...)
-				break
+		// Copy-on-write so shared read-only snapshot slices are never mutated.
+		nextPages := make([]int, 0, len(work.pages)-1)
+		for _, page := range work.pages {
+			if page != picked.page.PageIndex {
+				nextPages = append(nextPages, page)
 			}
 		}
+		work.pages = nextPages
 		if len(work.pages) == 0 {
 			for i, w := range pool {
 				if w == work {

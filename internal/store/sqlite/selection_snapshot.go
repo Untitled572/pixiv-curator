@@ -52,7 +52,7 @@ func (s *Store) StartSelectionSnapshots(ctx context.Context) <-chan struct{} {
 					return
 				case <-ticker.C:
 				case <-s.selectionSnapshotRefresh:
-					if time.Since(lastBuild) < time.Minute {
+					if time.Since(lastBuild) < 15*time.Second {
 						continue
 					}
 				}
@@ -151,20 +151,48 @@ func (s *Store) snapshotEligibleWorks(ctx context.Context, tx *sql.Tx, rules dom
 	}
 	if revision != snap.revision {
 		s.RequestSelectionSnapshotRefresh()
-		return nil, false, nil
+		// For small catalogs, require exact revision equality so newly added or
+		// changed works are immediately visible. For large catalogs under steady
+		// background ingestion, reuse a recent snapshot (filtering live blocked/paused
+		// artists and dislikes) and let the final point query re-verify eligibility.
+		if len(snap.works) < 100 || time.Since(snap.builtAt) >= 5*time.Minute {
+			return nil, false, nil
+		}
 	}
 	if artistID == 0 && accountID == "" && rules.MinWidth == 0 && rules.MinHeight == 0 && len(rules.IncludeTags) == 0 && len(rules.ExcludeTags) == 0 {
-		return snapshotCommonWorks(ctx, tx, snap, orientation, rules, recentIDs)
+		return snapshotCommonWorks(ctx, tx, snap, orientation, rules, recentIDs, revision != snap.revision)
 	}
 	return nil, false, nil
 }
 
-func snapshotCommonWorks(ctx context.Context, tx *sql.Tx, snap *selectionSnapshot, orientation string, rules domain.SelectionRules, recentIDs []int64) (map[int64]*stratifiedWork, bool, error) {
-	recent := map[int64]bool{}
+func snapshotCommonWorks(ctx context.Context, tx *sql.Tx, snap *selectionSnapshot, orientation string, rules domain.SelectionRules, recentIDs []int64, checkLiveArtists bool) (map[int64]*stratifiedWork, bool, error) {
+	recent := make(map[int64]bool, len(recentIDs))
 	for _, id := range recentIDs {
 		recent[id] = true
 	}
+	var inactiveArtists map[int64]bool
+	if checkLiveArtists {
+		inactiveArtists = map[int64]bool{}
+		rows, err := tx.QueryContext(ctx, `SELECT id FROM artists WHERE review_status<>'approved' OR collection_enabled=0`)
+		if err != nil {
+			return nil, false, err
+		}
+		for rows.Next() {
+			var id int64
+			if err = rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, false, err
+			}
+			inactiveArtists[id] = true
+		}
+		if err = rows.Err(); err != nil {
+			rows.Close()
+			return nil, false, err
+		}
+		rows.Close()
+	}
 	disliked := map[snapshotPageKey]bool{}
+	dislikedWorks := map[int64]bool{}
 	rows, err := tx.QueryContext(ctx, `SELECT illust_id,page_index FROM image_feedback WHERE value='dislike'`)
 	if err != nil {
 		return nil, false, err
@@ -177,6 +205,7 @@ func snapshotCommonWorks(ctx context.Context, tx *sql.Tx, snap *selectionSnapsho
 			return nil, false, err
 		}
 		disliked[snapshotPageKey{id, page}] = true
+		dislikedWorks[id] = true
 	}
 	if err = rows.Err(); err != nil {
 		rows.Close()
@@ -201,8 +230,14 @@ func snapshotCommonWorks(ctx context.Context, tx *sql.Tx, snap *selectionSnapsho
 		return nil, false, err
 	}
 	rows.Close()
-	works := map[int64]*stratifiedWork{}
-	for artist, artistWorks := range snap.views[orientation] {
+
+	view := snap.views[orientation]
+	works := make(map[int64]*stratifiedWork, len(snap.works))
+	backing := make([]stratifiedWork, 0, len(snap.works))
+	for artist, artistWorks := range view {
+		if inactiveArtists[artist] {
+			continue
+		}
 		for id, pages := range artistWorks {
 			meta := snap.works[id]
 			if meta == nil {
@@ -211,17 +246,28 @@ func snapshotCommonWorks(ctx context.Context, tx *sql.Tx, snap *selectionSnapsho
 			if recent[id] || excluded[id] || !allowedSnapshot(meta.rating, rules.AllowedRatings) || !allowedSnapshot(meta.ai, rules.AllowedAI) {
 				continue
 			}
-			for _, page := range pages {
-				if disliked[snapshotPageKey{id, page}] {
+			selectedPages := pages
+			if dislikedWorks[id] {
+				filtered := make([]int, 0, len(pages))
+				for _, page := range pages {
+					if !disliked[snapshotPageKey{id, page}] {
+						filtered = append(filtered, page)
+					}
+				}
+				if len(filtered) == 0 {
 					continue
 				}
-				w := works[id]
-				if w == nil {
-					w = &stratifiedWork{id: id, artist: artist, created: meta.created, bookmarks: meta.bookmarks, views: meta.views, multiplier: 1}
-					works[id] = w
-				}
-				w.pages = append(w.pages, page)
+				selectedPages = filtered
 			}
+			if len(selectedPages) == 0 {
+				continue
+			}
+			backing = append(backing, stratifiedWork{
+				id: id, artist: artist, created: meta.created,
+				bookmarks: meta.bookmarks, views: meta.views,
+				pages: selectedPages, multiplier: 1,
+			})
+			works[id] = &backing[len(backing)-1]
 		}
 	}
 	return works, true, nil

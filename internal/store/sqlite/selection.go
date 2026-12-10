@@ -25,12 +25,70 @@ type selectionPage struct {
 }
 
 // Select chooses a qualified image page, writes both the bounded anti-repeat
-// record and the persistent distribution event in one transaction.
+// record and the persistent distribution event in one short writer transaction.
+// The read-heavy sampling phase runs on adminReadDB so concurrent /random calls
+// and background ingestion jobs do not contend on the single writer connection.
 func (s *Store) Select(ctx context.Context, req domain.SelectionRequest) (domain.SelectedPage, error) {
 	if req.ArtistID < 0 {
 		return domain.SelectedPage{}, domain.ErrInvalid
 	}
 	if err := domain.ValidateRules(req.SelectionRules); err != nil {
+		return domain.SelectedPage{}, err
+	}
+
+	readTx, err := s.adminReadDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return domain.SelectedPage{}, err
+	}
+	var hasArtworks bool
+	if err = readTx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM artworks)`).Scan(&hasArtworks); err != nil {
+		readTx.Rollback()
+		return domain.SelectedPage{}, err
+	}
+	if !hasArtworks {
+		readTx.Rollback()
+		return domain.SelectedPage{}, domain.ErrCatalogEmpty
+	}
+	global, err := preferencesInTx(ctx, readTx)
+	if err != nil {
+		readTx.Rollback()
+		return domain.SelectedPage{}, err
+	}
+	rules, impossible, err := combineSelectionRules(global, req)
+	if err != nil {
+		readTx.Rollback()
+		return domain.SelectedPage{}, err
+	}
+	var candidate selectionPage
+	repeated := false
+	if !impossible {
+		recentIDs, e := recentArtworkIDs(ctx, readTx, time.Now().Add(-selectionWindow).UnixMilli())
+		if e != nil {
+			readTx.Rollback()
+			return domain.SelectedPage{}, e
+		}
+		candidate, err = s.choosePage(ctx, readTx, rules, req.ArtistID, req.AccountID, recentIDs, false)
+		if err != nil {
+			readTx.Rollback()
+			return domain.SelectedPage{}, err
+		}
+		if candidate.page.IllustID == 0 {
+			candidate, err = s.choosePage(ctx, readTx, rules, req.ArtistID, req.AccountID, nil, true)
+			if err != nil {
+				readTx.Rollback()
+				return domain.SelectedPage{}, err
+			}
+			repeated = candidate.page.IllustID != 0
+		}
+	}
+	readTx.Rollback()
+
+	if candidate.page.IllustID == 0 {
+		return domain.SelectedPage{}, domain.ErrNoMatch
+	}
+
+	selectionID, err := newSelectionID()
+	if err != nil {
 		return domain.SelectedPage{}, err
 	}
 
@@ -40,44 +98,33 @@ func (s *Store) Select(ctx context.Context, req domain.SelectionRequest) (domain
 	}
 	defer tx.Rollback()
 
-	var hasArtworks bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM artworks)`).Scan(&hasArtworks); err != nil {
-		return domain.SelectedPage{}, err
-	}
-	if !hasArtworks {
-		return domain.SelectedPage{}, domain.ErrCatalogEmpty
-	}
-
-	global, err := preferencesInTx(ctx, tx)
-	if err != nil {
-		return domain.SelectedPage{}, err
-	}
-	rules, impossible, err := combineSelectionRules(global, req)
-	if err != nil {
-		return domain.SelectedPage{}, err
-	}
-	selectionID, err := newSelectionID()
-	if err != nil {
-		return domain.SelectedPage{}, err
-	}
-
-	var selected selectionPage
-	repeated := false
-	if !impossible {
-		recentIDs, e := recentArtworkIDs(ctx, tx, time.Now().Add(-selectionWindow).UnixMilli())
+	selected := candidate
+	// Re-check anti-repeat under the writer lock so concurrent /random requests
+	// do not return the same artwork while an alternative exists.
+	if !repeated {
+		liveRecent, e := recentArtworkIDs(ctx, tx, time.Now().Add(-selectionWindow).UnixMilli())
 		if e != nil {
 			return domain.SelectedPage{}, e
 		}
-		selected, err = s.choosePage(ctx, tx, rules, req.ArtistID, req.AccountID, recentIDs, false)
-		if err != nil {
-			return domain.SelectedPage{}, err
+		collided := false
+		for _, id := range liveRecent {
+			if id == selected.page.IllustID {
+				collided = true
+				break
+			}
 		}
-		if selected.page.IllustID == 0 {
-			selected, err = s.choosePage(ctx, tx, rules, req.ArtistID, req.AccountID, nil, true)
+		if collided {
+			selected, err = s.choosePage(ctx, tx, rules, req.ArtistID, req.AccountID, liveRecent, false)
 			if err != nil {
 				return domain.SelectedPage{}, err
 			}
-			repeated = selected.page.IllustID != 0
+			if selected.page.IllustID == 0 {
+				selected, err = s.choosePage(ctx, tx, rules, req.ArtistID, req.AccountID, nil, true)
+				if err != nil {
+					return domain.SelectedPage{}, err
+				}
+				repeated = selected.page.IllustID != 0
+			}
 		}
 	}
 	if selected.page.IllustID == 0 {
@@ -133,7 +180,7 @@ func (s *Store) EligiblePageWithRequest(ctx context.Context, id int64, index int
 	if id <= 0 || index < 0 {
 		return domain.SelectedPage{}, domain.ErrInvalid
 	}
-	global, err := preferences(ctx, s.db)
+	global, err := preferences(ctx, s.adminReadDB)
 	if err != nil {
 		return domain.SelectedPage{}, err
 	}
@@ -155,7 +202,7 @@ func (s *Store) EligiblePageWithRequest(ctx context.Context, id int64, index int
 	args = append(args, id, index)
 	query := selectionPageQuery(where, "")
 	var result domain.SelectedPage
-	if err = s.db.QueryRowContext(ctx, query, args...).Scan(&result.IllustID, &result.ArtistID, &result.PageIndex, &result.Width, &result.Height, &result.OriginalURL, &result.PreviewURL); err != nil {
+	if err = s.adminReadDB.QueryRowContext(ctx, query, args...).Scan(&result.IllustID, &result.ArtistID, &result.PageIndex, &result.Width, &result.Height, &result.OriginalURL, &result.PreviewURL); err != nil {
 		if err == sql.ErrNoRows {
 			return domain.SelectedPage{}, domain.ErrNotFound
 		}
