@@ -311,7 +311,13 @@
         const artist = item.artist || {}, id = String(artist.id || "");
         const card = node("article", "library-review-card"); card.dataset.artistId = id;
         const heading = node("div", "library-review-heading");
-        const identity = node("div"), name = node("h3", "artist-name"), profile = node("a", "candidate-title-button", artist.name || "Pixiv UID " + id); profile.href = `https://www.pixiv.net/users/${encodeURIComponent(id)}`; profile.target = "_blank"; profile.rel = "noopener noreferrer"; name.append(profile); identity.append(name, node("p", "artist-id", "UID " + id)); heading.append(identity);
+        const identity = node("div"), titleRow = node("div", "artist-title-row"), name = node("h3", "artist-name"), profile = node("a", "candidate-title-button", artist.name || "Pixiv UID " + id); profile.href = `https://www.pixiv.net/users/${encodeURIComponent(id)}`; profile.target = "_blank"; profile.rel = "noopener noreferrer"; name.append(profile); titleRow.append(name);
+        if (item.summary?.pages_trimmed || item.trimmed) {
+          const badge = node("span", "status-pill is-trimmed", "已减半");
+          badge.title = "已执行过减半收录、去掉末页或去除旧图";
+          titleRow.append(badge);
+        }
+        identity.append(titleRow, node("p", "artist-id", "UID " + id)); heading.append(identity);
         const keep = button(heading, "保留", "button button-quiet button-small", async () => {
           keep.disabled = true;
           try {

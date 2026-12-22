@@ -525,7 +525,7 @@ func (s *Store) LibraryArtistSummary(ctx context.Context, id int64) (domain.Libr
 
 func libraryArtistSummary(ctx context.Context, tx *sql.Tx, id int64, where string, args []any) (domain.LibraryCleanupSummary, error) {
 	var summary domain.LibraryCleanupSummary
-	err := tx.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(rating IN ('r18','r18g')),0),COALESCE(SUM(rating<>'unknown'),0),COALESCE(SUM(ai_status='ai'),0),COALESCE(SUM(ai_status<>'unknown'),0),COALESCE(MAX(published_at),0),EXISTS(SELECT 1 FROM artworks WHERE artist_id=? AND kind<>'manga' AND retained_page_indices IS NOT NULL) FROM artworks WHERE artist_id=? AND visible=1`, id, id).Scan(&summary.Artworks, &summary.R18, &summary.KnownRating, &summary.AI, &summary.KnownAI, &summary.LatestPublished, &summary.PagesTrimmed)
+	err := tx.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(rating IN ('r18','r18g')),0),COALESCE(SUM(rating<>'unknown'),0),COALESCE(SUM(ai_status='ai'),0),COALESCE(SUM(ai_status<>'unknown'),0),COALESCE(MAX(published_at),0),(EXISTS(SELECT 1 FROM artists WHERE id=? AND trimmed_at IS NOT NULL) OR EXISTS(SELECT 1 FROM artworks WHERE artist_id=? AND kind<>'manga' AND retained_page_indices IS NOT NULL)) FROM artworks WHERE artist_id=? AND visible=1`, id, id, id).Scan(&summary.Artworks, &summary.R18, &summary.KnownRating, &summary.AI, &summary.KnownAI, &summary.LatestPublished, &summary.PagesTrimmed)
 	if err != nil {
 		return summary, err
 	}
