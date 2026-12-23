@@ -129,6 +129,9 @@ WHERE w.id=targets.illust_id`, id)
 		return 0, err
 	}
 	if removed > 0 {
+		if _, err = tx.ExecContext(ctx, `UPDATE library_cleanup_batch SET trimmed=1 WHERE artist_id=?`, id); err != nil {
+			return 0, err
+		}
 		if _, err = tx.ExecContext(ctx, `UPDATE artists SET trimmed_at=? WHERE id=?`, time.Now().UnixMilli(), id); err != nil {
 			return 0, err
 		}
@@ -203,6 +206,9 @@ WHERE id IN (SELECT id FROM drop_works)`, id, keep)
 	if _, err = tx.ExecContext(ctx, `DELETE FROM artwork_preferences
  WHERE value='dislike'
  AND illust_id IN (SELECT id FROM artworks WHERE artist_id=? AND kind<>'manga' AND visible=0 AND retained_page_indices='[]')`, id); err != nil {
+		return 0, 0, 0, err
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE library_cleanup_batch SET trimmed=1 WHERE artist_id=?`, id); err != nil {
 		return 0, 0, 0, err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE artists SET trimmed_at=? WHERE id=?`, time.Now().UnixMilli(), id); err != nil {

@@ -315,26 +315,30 @@ func startCleanupCooldown(ctx context.Context, tx *sql.Tx, id, round int64, kept
 	return err
 }
 func coolCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
-	rows, err := tx.QueryContext(ctx, `SELECT b.artist_id FROM library_cleanup_batch b JOIN artists a ON a.id=b.artist_id WHERE b.kept=0 AND a.review_status='approved' AND a.collection_enabled=1`)
+	rows, err := tx.QueryContext(ctx, `SELECT b.artist_id, (b.trimmed=1 OR a.trimmed_at IS NOT NULL) FROM library_cleanup_batch b JOIN artists a ON a.id=b.artist_id WHERE b.kept=0 AND a.review_status='approved' AND a.collection_enabled=1`)
 	if err != nil {
 		return err
 	}
-	ids := []int64{}
+	type batchCooldown struct {
+		id       int64
+		longCool bool
+	}
+	items := []batchCooldown{}
 	for rows.Next() {
-		var id int64
-		if err = rows.Scan(&id); err != nil {
+		var item batchCooldown
+		if err = rows.Scan(&item.id, &item.longCool); err != nil {
 			rows.Close()
 			return err
 		}
-		ids = append(ids, id)
+		items = append(items, item)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
 		return err
 	}
-	for _, id := range ids {
-		if err = startCleanupCooldown(ctx, tx, id, round, false); err != nil {
+	for _, item := range items {
+		if err = startCleanupCooldown(ctx, tx, item.id, round, item.longCool); err != nil {
 			return err
 		}
 	}

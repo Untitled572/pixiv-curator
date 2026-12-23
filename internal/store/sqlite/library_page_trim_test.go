@@ -273,3 +273,80 @@ INSERT INTO artwork_preferences VALUES (101,'dislike',10);`); err != nil {
 		t.Fatalf("trim feedback: remainingDislikes=%d remainingLikes=%d", remainingDislikes, remainingLikes)
 	}
 }
+
+func TestTrimmedArtistsUseKeepCooldownOnNextBatch(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	// Artist 1: keep; Artist 2: trim; Artist 3: remove old artworks; Artist 4: remove last pages; Artist 5: untouched skip.
+	for id := int64(1); id <= 5; id++ {
+		seedEligibleArtist(t, s, id, "approved")
+	}
+	for id := int64(101); id <= 102; id++ {
+		seedSelectionArtwork(t, s, id, 1, "safe", "non_ai", nil, 1)
+	}
+	for id := int64(201); id <= 202; id++ {
+		seedSelectionArtwork(t, s, id, 2, "safe", "non_ai", nil, 2)
+	}
+	for id := int64(301); id <= 310; id++ {
+		seedSelectionArtwork(t, s, id, 3, "safe", "non_ai", nil, 1)
+	}
+	for id := int64(401); id <= 402; id++ {
+		seedSelectionArtwork(t, s, id, 4, "safe", "non_ai", nil, 2)
+	}
+	for id := int64(501); id <= 502; id++ {
+		seedSelectionArtwork(t, s, id, 5, "safe", "non_ai", nil, 1)
+	}
+
+	round, _, _, err := s.LibraryCleanupReview(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.KeepLibraryCleanupArtist(ctx, 1, round); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.TrimLibraryArtistPages(ctx, 2, round); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := s.RemoveLibraryArtistOldArtworks(ctx, 3, round); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 4, round); err != nil || removed == 0 {
+		t.Fatalf("RemoveLibraryArtistLastPages: removed=%d err=%v", removed, err)
+	}
+	if _, _, _, err := s.NextLibraryCleanup(ctx, round); err != nil {
+		t.Fatal(err)
+	}
+
+	type cooldown struct {
+		untilRound int64
+		minSpan    int64
+		maxSpan    int64
+	}
+	readCooldown := func(artistID int64) cooldown {
+		t.Helper()
+		var until, started, minAt, maxAt int64
+		if err := s.db.QueryRowContext(ctx, `SELECT until_round, started_at, min_at, max_at FROM library_cleanup_skip WHERE artist_id=?`, artistID).Scan(&until, &started, &minAt, &maxAt); err != nil {
+			t.Fatalf("read cooldown for artist %d: %v", artistID, err)
+		}
+		return cooldown{untilRound: until, minSpan: minAt - started, maxSpan: maxAt - started}
+	}
+
+	kept := readCooldown(1)
+	trimmed := readCooldown(2)
+	prunedOld := readCooldown(3)
+	prunedLast := readCooldown(4)
+	skipped := readCooldown(5)
+
+	if trimmed != kept {
+		t.Fatalf("trimmed cooldown %+v != kept cooldown %+v", trimmed, kept)
+	}
+	if prunedOld != kept {
+		t.Fatalf("pruned-old cooldown %+v != kept cooldown %+v", prunedOld, kept)
+	}
+	if prunedLast != kept {
+		t.Fatalf("pruned-last cooldown %+v != kept cooldown %+v", prunedLast, kept)
+	}
+	if skipped.untilRound >= kept.untilRound || skipped.minSpan >= kept.minSpan || skipped.maxSpan >= kept.maxSpan {
+		t.Fatalf("skipped cooldown %+v should be shorter than kept %+v", skipped, kept)
+	}
+}
