@@ -70,6 +70,9 @@ UPDATE artworks SET retained_page_indices=limits.page_indices FROM limits WHERE 
 	if _, err = tx.ExecContext(ctx, `UPDATE artists SET trimmed_at=? WHERE id=?`, time.Now().UnixMilli(), id); err != nil {
 		return 0, 0, err
 	}
+	if err = refreshCleanupBatchReason(ctx, tx, id); err != nil {
+		return 0, 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, 0, err
 	}
@@ -124,7 +127,7 @@ WHERE w.id=targets.illust_id`, id)
 	if err != nil {
 		return 0, err
 	}
-	removed, err := deleteExcludedArtistPages(ctx, tx, id, "", false)
+	removed, err := deleteExcludedArtistPages(ctx, tx, id, "", true)
 	if err != nil {
 		return 0, err
 	}
@@ -135,11 +138,15 @@ WHERE w.id=targets.illust_id`, id)
 		if _, err = tx.ExecContext(ctx, `UPDATE artists SET trimmed_at=? WHERE id=?`, time.Now().UnixMilli(), id); err != nil {
 			return 0, err
 		}
+		if err = refreshCleanupBatchReason(ctx, tx, id); err != nil {
+			return 0, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
 	if removed > 0 {
+		s.stratifiedFeedbackTags.Store(nil)
 		s.RequestSelectionSnapshotRefresh()
 	}
 	return removed, nil
@@ -214,12 +221,174 @@ WHERE id IN (SELECT id FROM drop_works)`, id, keep)
 	if _, err = tx.ExecContext(ctx, `UPDATE artists SET trimmed_at=? WHERE id=?`, time.Now().UnixMilli(), id); err != nil {
 		return 0, 0, 0, err
 	}
+	if err = refreshCleanupBatchReason(ctx, tx, id); err != nil {
+		return 0, 0, 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, 0, 0, err
 	}
 	s.stratifiedFeedbackTags.Store(nil)
 	s.RequestSelectionSnapshotRefresh()
 	return total, keep, removedPages, nil
+}
+
+// RemoveLibraryArtistDislikedPages removes only the pages marked as disliked
+// for the review artist. Works with remaining pages keep them via
+// retained_page_indices; works with no remaining pages are hidden (visible=0).
+func (s *Store) RemoveLibraryArtistDislikedPages(ctx context.Context, id, round int64) (int64, int64, error) {
+	if id <= 0 || round <= 0 {
+		return 0, 0, domain.ErrInvalid
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer tx.Rollback()
+
+	var matched int
+	err = tx.QueryRowContext(ctx, `SELECT 1
+ FROM library_cleanup_batch b JOIN artists a ON a.id=b.artist_id
+ JOIN library_cleanup_state state ON state.id=1 AND state.initialized=1 AND state.round=?
+ WHERE b.artist_id=? AND b.kept=0
+ AND a.review_status='approved' AND a.collection_enabled=1
+ AND NOT EXISTS(SELECT 1 FROM jobs WHERE dedupe_key=? AND state IN ('pending','running','retry_wait','paused_auth'))`,
+		round, id, fmt.Sprintf("artist-restore:%d", id)).Scan(&matched)
+	if err == sql.ErrNoRows {
+		return 0, 0, domain.ErrConflict
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+
+	var hiddenArtworks int64
+	err = tx.QueryRowContext(ctx, `SELECT COUNT(*)
+ FROM artworks w
+ WHERE w.artist_id=? AND w.visible=1 AND w.kind<>'manga'
+   AND EXISTS(SELECT 1 FROM image_pages p JOIN image_feedback f ON f.illust_id=p.illust_id AND f.page_index=p.page_index AND f.value='dislike' WHERE p.illust_id=w.id)
+   AND NOT EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=w.id AND NOT EXISTS(SELECT 1 FROM image_feedback f WHERE f.illust_id=p.illust_id AND f.page_index=p.page_index AND f.value='dislike'))`, id).Scan(&hiddenArtworks)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	_, err = tx.ExecContext(ctx, `WITH targets AS MATERIALIZED (
+ SELECT w.id AS illust_id,
+   COALESCE((
+     SELECT json_group_array(p.page_index ORDER BY p.page_index)
+     FROM image_pages p
+     WHERE p.illust_id=w.id
+       AND NOT EXISTS(SELECT 1 FROM image_feedback f WHERE f.illust_id=p.illust_id AND f.page_index=p.page_index AND f.value='dislike')
+   ), '[]') AS keep_indices
+ FROM artworks w
+ WHERE w.artist_id=? AND w.visible=1 AND w.kind<>'manga'
+   AND EXISTS(SELECT 1 FROM image_pages p JOIN image_feedback f ON f.illust_id=p.illust_id AND f.page_index=p.page_index AND f.value='dislike' WHERE p.illust_id=w.id)
+)
+UPDATE artworks AS w
+SET retained_page_indices=targets.keep_indices,
+    visible=CASE WHEN targets.keep_indices='[]' THEN 0 ELSE w.visible END
+FROM targets
+WHERE w.id=targets.illust_id`, id)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	removedPages, err := deleteExcludedArtistPages(ctx, tx, id, "", true)
+	if err != nil {
+		return 0, 0, err
+	}
+	if removedPages > 0 {
+		if _, err = tx.ExecContext(ctx, `DELETE FROM artwork_preferences
+ WHERE value='dislike'
+ AND illust_id IN (SELECT id FROM artworks WHERE artist_id=? AND kind<>'manga' AND visible=0 AND retained_page_indices='[]')`, id); err != nil {
+			return 0, 0, err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE library_cleanup_batch SET trimmed=1 WHERE artist_id=?`, id); err != nil {
+			return 0, 0, err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE artists SET trimmed_at=? WHERE id=?`, time.Now().UnixMilli(), id); err != nil {
+			return 0, 0, err
+		}
+		if err = refreshCleanupBatchReason(ctx, tx, id); err != nil {
+			return 0, 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	if removedPages > 0 {
+		s.stratifiedFeedbackTags.Store(nil)
+		s.RequestSelectionSnapshotRefresh()
+	}
+	return removedPages, hiddenArtworks, nil
+}
+
+// refreshCleanupBatchReason clears stale priority audit reasons on the current
+// review batch when a trim/prune operation removes the triggering condition.
+func refreshCleanupBatchReason(ctx context.Context, tx *sql.Tx, artistID int64) error {
+	var reason string
+	err := tx.QueryRowContext(ctx, `SELECT audit_reason FROM library_cleanup_batch WHERE artist_id=?`, artistID).Scan(&reason)
+	if err == sql.ErrNoRows || reason == "" || reason == "routine" {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	stillValid := true
+	switch reason {
+	case "dislikes":
+		var likes, dislikes int64
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(f.value='like'),0), COALESCE(SUM(f.value='dislike'),0)
+ FROM image_feedback f
+ JOIN artworks w ON w.id=f.illust_id
+ WHERE w.artist_id=? AND w.visible=1 AND w.kind<>'manga'
+   AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=f.illust_id AND p.page_index=f.page_index AND p.media_state='indexed')`, artistID).Scan(&likes, &dislikes); err != nil {
+			return err
+		}
+		stillValid = dislikes-likes > 0
+	case "new_dislikes":
+		var recent int64
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*)
+ FROM image_feedback f
+ JOIN artworks w ON w.id=f.illust_id
+ LEFT JOIN library_cleanup_skip s ON s.artist_id=w.artist_id
+ WHERE w.artist_id=? AND w.visible=1 AND w.kind<>'manga' AND f.value='dislike'
+   AND f.updated_at>COALESCE(s.started_at,0)
+   AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=f.illust_id AND p.page_index=f.page_index AND p.media_state='indexed')`, artistID).Scan(&recent); err != nil {
+			return err
+		}
+		stillValid = recent >= 2
+	case "large_catalog", cleanupPageRatioReason:
+		var works, pages int64
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(DISTINCT w.id), COUNT(p.illust_id)
+ FROM artworks w
+ LEFT JOIN image_pages p ON p.illust_id=w.id AND p.media_state='indexed'
+ WHERE w.artist_id=? AND w.visible=1 AND w.kind<>'manga'`, artistID).Scan(&works, &pages); err != nil {
+			return err
+		}
+		if reason == "large_catalog" {
+			stillValid = pages >= 1000
+		} else {
+			stillValid = works > 0 && pages >= 50 && pages >= 2*works
+		}
+	case "recent_ai", "new_ai":
+		var hasAI bool
+		cutoff := time.Now().Add(-30 * 24 * time.Hour).UnixMilli()
+		if reason == "new_ai" {
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM artworks w LEFT JOIN library_cleanup_skip s ON s.artist_id=w.artist_id WHERE w.artist_id=? AND w.visible=1 AND w.ai_status='ai' AND w.created_at>COALESCE(s.started_at,0))`, artistID).Scan(&hasAI); err != nil {
+				return err
+			}
+		} else {
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM artworks w WHERE w.artist_id=? AND w.visible=1 AND w.kind<>'manga' AND w.ai_status='ai' AND w.published_at>=?)`, artistID, cutoff).Scan(&hasAI); err != nil {
+				return err
+			}
+		}
+		stillValid = hasAI
+	}
+	if !stillValid {
+		if _, err := tx.ExecContext(ctx, `UPDATE library_cleanup_batch SET slot_type='routine', audit_reason='routine', trigger_ai_id=NULL WHERE artist_id=?`, artistID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // History rows reference the exact page. When clearDislikes is true (trim or

@@ -533,7 +533,7 @@ func libraryArtistSummary(ctx context.Context, tx *sql.Tx, id int64, where strin
 	if err != nil {
 		return summary, err
 	}
-	err = tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(f.value='like'),0),COALESCE(SUM(f.value='dislike'),0) FROM image_feedback f JOIN artworks w ON w.id=f.illust_id WHERE w.artist_id=? AND w.kind<>'manga'`, id).Scan(&summary.Likes, &summary.Dislikes)
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(f.value='like'),0),COALESCE(SUM(f.value='dislike'),0) FROM image_feedback f JOIN artworks w ON w.id=f.illust_id WHERE w.artist_id=? AND w.visible=1 AND w.kind<>'manga' AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=f.illust_id AND p.page_index=f.page_index AND p.media_state='indexed')`, id).Scan(&summary.Likes, &summary.Dislikes)
 	if err != nil {
 		return summary, err
 	}

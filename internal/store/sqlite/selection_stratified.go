@@ -378,7 +378,7 @@ func snapshotWorkHasAllowedPage(snap *selectionSnapshot, fw *snapshotFlatWork, o
 func loadStratifiedFeedback(ctx context.Context, tx *sql.Tx) (map[int64]*tagVote, map[int64][2]float64, error) {
 	votes := map[int64]*tagVote{}
 	artistVotes := map[int64][2]float64{}
-	rows, err := tx.QueryContext(ctx, `SELECT f.value,at.tag_id FROM image_feedback f JOIN artworks a ON a.id=f.illust_id AND a.kind<>'manga' JOIN artwork_tags at ON at.illust_id=f.illust_id`)
+	rows, err := tx.QueryContext(ctx, `SELECT f.value,at.tag_id FROM image_feedback f CROSS JOIN artworks a ON a.id=f.illust_id AND a.visible=1 AND a.kind<>'manga' JOIN artwork_tags at ON at.illust_id=f.illust_id WHERE EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=f.illust_id AND p.page_index=f.page_index AND p.media_state='indexed')`)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -406,7 +406,7 @@ func loadStratifiedFeedback(ctx context.Context, tx *sql.Tx) (map[int64]*tagVote
 	if err = rows.Err(); err != nil {
 		return nil, nil, err
 	}
-	rows, err = tx.QueryContext(ctx, `SELECT a.artist_id,SUM(CASE f.value WHEN 'like' THEN 1 ELSE 0 END),SUM(CASE f.value WHEN 'dislike' THEN 1 ELSE 0 END) FROM image_feedback f CROSS JOIN artworks a ON a.id=f.illust_id WHERE a.kind<>'manga' GROUP BY a.artist_id`)
+	rows, err = tx.QueryContext(ctx, `SELECT a.artist_id,SUM(CASE f.value WHEN 'like' THEN 1 ELSE 0 END),SUM(CASE f.value WHEN 'dislike' THEN 1 ELSE 0 END) FROM image_feedback f CROSS JOIN artworks a ON a.id=f.illust_id WHERE a.visible=1 AND a.kind<>'manga' AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=f.illust_id AND p.page_index=f.page_index AND p.media_state='indexed') GROUP BY a.artist_id`)
 	if err != nil {
 		return nil, nil, err
 	}

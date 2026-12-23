@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 	"time"
 
@@ -19,12 +20,12 @@ func (s *Store) SetImageFeedback(ctx context.Context, illustID int64, pageIndex 
 		return "", err
 	}
 	defer tx.Rollback()
-	var exists bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM image_pages p JOIN artworks w ON w.id=p.illust_id WHERE p.illust_id=? AND p.page_index=? AND w.kind<>'manga')`, illustID, pageIndex).Scan(&exists); err != nil {
+	var artistID int64
+	if err = tx.QueryRowContext(ctx, `SELECT w.artist_id FROM image_pages p JOIN artworks w ON w.id=p.illust_id WHERE p.illust_id=? AND p.page_index=? AND w.kind<>'manga'`, illustID, pageIndex).Scan(&artistID); err != nil {
+		if err == sql.ErrNoRows {
+			return "", domain.ErrNotFound
+		}
 		return "", err
-	}
-	if !exists {
-		return "", domain.ErrNotFound
 	}
 	if value == "neutral" {
 		_, err = tx.ExecContext(ctx, `DELETE FROM image_feedback WHERE illust_id=? AND page_index=?`, illustID, pageIndex)
@@ -34,9 +35,15 @@ func (s *Store) SetImageFeedback(ctx context.Context, illustID int64, pageIndex 
 	if err != nil {
 		return "", err
 	}
+	if value != "dislike" {
+		if err = refreshCleanupBatchReason(ctx, tx, artistID); err != nil {
+			return "", err
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return "", err
 	}
+	s.stratifiedFeedbackTags.Store(nil)
 	return value, nil
 }
 
@@ -45,7 +52,11 @@ func (s *Store) SetImageFeedback(ctx context.Context, illustID int64, pageIndex 
 func (s *Store) ImageFeedbackTags(ctx context.Context) (map[string]float64, error) {
 	counts := map[string]float64{}
 	rows, err := s.db.QueryContext(ctx, `SELECT t.normalized_name,SUM(CASE f.value WHEN 'like' THEN 1.0 ELSE -1.0 END) AS score
-		FROM image_feedback f JOIN artwork_tags at ON at.illust_id=f.illust_id JOIN tags t ON t.id=at.tag_id
+		FROM image_feedback f
+		CROSS JOIN artworks w ON w.id=f.illust_id AND w.visible=1 AND w.kind<>'manga'
+		JOIN artwork_tags at ON at.illust_id=f.illust_id
+		JOIN tags t ON t.id=at.tag_id
+		WHERE EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=f.illust_id AND p.page_index=f.page_index AND p.media_state='indexed')
 		GROUP BY t.normalized_name ORDER BY ABS(score) DESC,t.normalized_name LIMIT 10000`)
 	if err != nil {
 		return nil, err

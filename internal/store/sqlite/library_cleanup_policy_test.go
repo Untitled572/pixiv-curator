@@ -121,6 +121,11 @@ func TestCleanupPendingExceptionWaitsForPrioritySlot(t *testing.T) {
 		if _, err := s.db.Exec(`UPDATE artists SET review_status='approved',collection_enabled=1 WHERE id=?`, id); err != nil {
 			t.Fatal(err)
 		}
+		seedSelectionArtwork(t, s, id*100+1, id, "safe", "non_ai", nil, 1)
+		seedSelectionArtwork(t, s, id*100+2, id, "safe", "non_ai", nil, 1)
+		if _, err := s.db.Exec(`INSERT INTO image_feedback VALUES(?,0,'dislike',?),(?,0,'dislike',?)`, id*100+1, now-500, id*100+2, now-500); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := s.db.Exec(`INSERT INTO library_cleanup_skip(artist_id,until_round,started_at,min_at,max_at,pending_reason) VALUES(?,100,?,?,?,'new_dislikes')`, id, now-1000, now+100000, now+200000); err != nil {
 			t.Fatal(err)
 		}

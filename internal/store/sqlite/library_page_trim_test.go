@@ -350,3 +350,77 @@ func TestTrimmedArtistsUseKeepCooldownOnNextBatch(t *testing.T) {
 		t.Fatalf("skipped cooldown %+v should be shorter than kept %+v", skipped, kept)
 	}
 }
+
+func TestRemoveLibraryArtistDislikedPagesAndReasonRefresh(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	seedEligibleArtist(t, s, 1, "approved")
+	seedEligibleArtist(t, s, 2, "approved")
+
+	// Artist 1: work 101 (1 page, disliked -> hidden), work 102 (3 pages, page 1 disliked -> keeps [0,2]), work 103 (1 page, untouched).
+	seedSelectionArtwork(t, s, 101, 1, "safe", "non_ai", nil, 1)
+	seedSelectionArtwork(t, s, 102, 1, "safe", "non_ai", nil, 3)
+	seedSelectionArtwork(t, s, 103, 1, "safe", "non_ai", nil, 1)
+	// Artist 2: work 201 (2 pages, last page disliked -> RemoveLibraryArtistLastPages should clear dislike & downgrade audit_reason).
+	seedSelectionArtwork(t, s, 201, 2, "safe", "non_ai", nil, 2)
+
+	if _, err := s.db.ExecContext(ctx, `
+INSERT INTO image_feedback VALUES (101,0,'dislike',10),(102,1,'dislike',10),(201,1,'dislike',10);
+INSERT INTO artwork_preferences VALUES (101,'dislike',10);`); err != nil {
+		t.Fatal(err)
+	}
+
+	round, items, _, err := s.LibraryCleanupReview(ctx)
+	if err != nil || len(items) != 2 {
+		t.Fatalf("LibraryCleanupReview: len=%d err=%v", len(items), err)
+	}
+	for _, item := range items {
+		if item.AuditReason != "dislikes" {
+			t.Fatalf("expected artist %d audit_reason=dislikes, got %q", item.Artist.ID, item.AuditReason)
+		}
+	}
+
+	// Remove disliked pages for artist 1.
+	removedPages, hiddenWorks, err := s.RemoveLibraryArtistDislikedPages(ctx, 1, round)
+	if err != nil || removedPages != 2 || hiddenWorks != 1 {
+		t.Fatalf("RemoveLibraryArtistDislikedPages: removedPages=%d hiddenWorks=%d err=%v", removedPages, hiddenWorks, err)
+	}
+
+	// Verify work 101 hidden, work 102 keeps pages 0 & 2, work 103 untouched, dislikes cleared.
+	var vis101, vis102, vis103, pages102, dislikes1, pref101 int
+	if err := s.db.QueryRowContext(ctx, `SELECT
+	 (SELECT visible FROM artworks WHERE id=101),
+	 (SELECT visible FROM artworks WHERE id=102),
+	 (SELECT visible FROM artworks WHERE id=103),
+	 (SELECT COUNT(*) FROM image_pages WHERE illust_id=102),
+	 (SELECT COUNT(*) FROM image_feedback WHERE illust_id IN (101,102,103) AND value='dislike'),
+	 (SELECT COUNT(*) FROM artwork_preferences WHERE illust_id=101 AND value='dislike')`).Scan(&vis101, &vis102, &vis103, &pages102, &dislikes1, &pref101); err != nil {
+		t.Fatal(err)
+	}
+	if vis101 != 0 || vis102 != 1 || vis103 != 1 || pages102 != 2 || dislikes1 != 0 || pref101 != 0 {
+		t.Fatalf("after remove-disliked: vis=(%d,%d,%d) pages102=%d dislikes1=%d pref101=%d", vis101, vis102, vis103, pages102, dislikes1, pref101)
+	}
+
+	// Remove last pages for artist 2 should also clear dislike on page 1 and downgrade audit_reason.
+	removedLast, err := s.RemoveLibraryArtistLastPages(ctx, 2, round)
+	if err != nil || removedLast != 1 {
+		t.Fatalf("RemoveLibraryArtistLastPages: removed=%d err=%v", removedLast, err)
+	}
+
+	// Reload review batch: both artists must no longer have audit_reason='dislikes' and dislikes summary must be 0.
+	_, refreshed, _, err := s.LibraryCleanupReview(ctx)
+	if err != nil || len(refreshed) != 2 {
+		t.Fatalf("reload review: len=%d err=%v", len(refreshed), err)
+	}
+	for _, item := range refreshed {
+		if item.AuditReason != "routine" {
+			t.Fatalf("artist %d audit_reason after removing dislikes = %q, want routine", item.Artist.ID, item.AuditReason)
+		}
+		if item.Summary.Dislikes != 0 {
+			t.Fatalf("artist %d summary.Dislikes = %d, want 0", item.Artist.ID, item.Summary.Dislikes)
+		}
+		if !item.Summary.PagesTrimmed {
+			t.Fatalf("artist %d expected PagesTrimmed=true", item.Artist.ID)
+		}
+	}
+}

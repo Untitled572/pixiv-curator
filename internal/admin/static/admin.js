@@ -448,6 +448,42 @@
         });
         removeOld.disabled = Number(item.summary?.artworks || 0) < 2;
         removeOld.title = "保留从新到旧 90% 的作品，丢弃最早的 10%（可多次点击，至少保留 1 件）";
+        if (Number(item.summary?.dislikes || 0) > 0) {
+          let confirmRemoveDisliked = false;
+          const removeDisliked = button(actions, "移除点踩", "button button-small library-trim-button", async () => {
+            if (removeDisliked.disabled || libraryRemovalPending) return;
+            if (!confirmRemoveDisliked) {
+              confirmRemoveDisliked = true;
+              removeDisliked.textContent = "确认移除点踩?";
+              return;
+            }
+            confirmRemoveDisliked = false;
+            libraryRemovalPending = true;
+            trigger.disabled = true;
+            list.inert = true;
+            removeDisliked.textContent = "处理中…";
+            let refresh = false;
+            try {
+              const res = await api(`/admin/api/library/artists/${encodeURIComponent(id)}/remove-disliked-pages`, {
+                method: "POST", body: JSON.stringify({ round: result.round })
+              });
+              refresh = true;
+              showMessage(res.removed_pages > 0
+                ? `已移除 ${res.removed_pages} 张点踩图片${res.hidden_artworks ? `（隐藏 ${res.hidden_artworks} 件作品）` : ""}。`
+                : "当前没有可移除的点踩图片。");
+            } catch (error) {
+              refresh = error.message === "CONFLICT";
+              report(error, "移除点踩");
+            } finally {
+              libraryRemovalPending = false;
+              trigger.disabled = false;
+              list.inert = false;
+              removeDisliked.textContent = "移除点踩";
+              if (refresh) await loadLibraryReview();
+            }
+          });
+          removeDisliked.title = "仅移除该画师已被点踩的图片页（作品剩余页为空时隐藏该作品，并清除对应点踩记录）";
+        }
         button(actions, "移出图库", "button button-danger button-small", async (event) => {
           const remove = event.currentTarget;
           if (remove.disabled || libraryRemovalPending) return;
