@@ -247,29 +247,46 @@ func TestCleanupPrioritizesArtistsWithMostlyTwoOrThreeRecentPages(t *testing.T) 
 	}
 }
 
-func TestCleanupFallbackSamplesOldestCooledWhenPoolEmpty(t *testing.T) {
+func TestCleanupReturnsEmptyWhenAllArtistsCooling(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t)
 	now := time.Now().UnixMilli()
 	day := int64((24 * time.Hour) / time.Millisecond)
 
-	// Artists 1..3 cooled 2..4 days ago (still before min_at, eligible for fallback oldest-first).
-	// Artist 4 cooled 1 hour ago (excluded from immediate fallback).
-	// Artist 5 newly enabled 1 hour ago (excluded by 3-day grace period).
-	for id := int64(1); id <= 5; id++ {
+	for id := int64(1); id <= 3; id++ {
 		seedEligibleArtist(t, s, id, "approved")
 		seedSelectionArtwork(t, s, id*100+1, id, "safe", "non_ai", nil, 1)
-	}
-	for id := int64(1); id <= 3; id++ {
 		started := now - (id+1)*day
-		if _, err := s.db.ExecContext(ctx, `INSERT INTO library_cleanup_skip(artist_id,until_round,started_at,min_at,max_at) VALUES(?,100,?,?,?)`, id, started, now+5*day, now+14*day); err != nil {
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO library_cleanup_skip(artist_id,until_round,started_at,min_at,max_at,last_batch_round) VALUES(?,100,?,?,?,1)`, id, started, now+5*day, now+14*day); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO library_cleanup_skip(artist_id,until_round,started_at,min_at,max_at) VALUES(4,100,?,?,?)`, now-day/24, now+5*day, now+14*day); err != nil {
+
+	_, items, _, err := s.LibraryCleanupReview(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE artists SET cleanup_enabled_at=? WHERE id=5`, now-day/24); err != nil {
+	if len(items) != 0 {
+		t.Fatalf("expected empty batch when all artists are cooling, got %d items: %+v", len(items), items)
+	}
+}
+
+func TestCleanupPrioritizesNewlyAddedReadyArtists(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	now := time.Now().UnixMilli()
+
+	// Artist 1: newly added and synced (ready -> should enter priority slot with reason new_artist).
+	// Artist 2: newly added, not synced yet and only 1 preview (should wait until ready).
+	// Artists 3..8: older routine artists (cleanup_enabled_at NULL).
+	for id := int64(1); id <= 8; id++ {
+		seedEligibleArtist(t, s, id, "approved")
+		seedSelectionArtwork(t, s, id*100+1, id, "safe", "non_ai", nil, 1)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE artists SET cleanup_enabled_at=?, last_synced_at=? WHERE id=1`, now-1000, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE artists SET cleanup_enabled_at=?, last_synced_at=NULL WHERE id=2`, now-1000); err != nil {
 		t.Fatal(err)
 	}
 
@@ -277,10 +294,19 @@ func TestCleanupFallbackSamplesOldestCooledWhenPoolEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(items) != 3 {
-		t.Fatalf("fallback items=%d want 3: %+v", len(items), items)
+	foundNew := false
+	for _, item := range items {
+		if item.Artist.ID == 2 {
+			t.Fatalf("unready new artist 2 should not enter batch yet: %+v", item)
+		}
+		if item.Artist.ID == 1 {
+			foundNew = true
+			if item.SlotType != "priority" || item.AuditReason != "new_artist" {
+				t.Fatalf("expected artist 1 to be priority/new_artist, got %+v", item)
+			}
+		}
 	}
-	if items[0].Artist.ID != 3 || items[1].Artist.ID != 2 || items[2].Artist.ID != 1 {
-		t.Fatalf("expected oldest-cooled order [3,2,1], got [%d,%d,%d]", items[0].Artist.ID, items[1].Artist.ID, items[2].Artist.ID)
+	if !foundNew {
+		t.Fatalf("newly added ready artist 1 was not prioritized into batch: %+v", items)
 	}
 }

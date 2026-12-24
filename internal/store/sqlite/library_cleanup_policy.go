@@ -31,8 +31,9 @@ type cleanupCandidate struct {
 func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 	now := time.Now().UnixMilli()
 	day := int64((24 * time.Hour) / time.Millisecond)
-	// Start the initial grace period only once. Older installations retain unknown enable times.
-	_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO library_cleanup_skip(artist_id,until_round,started_at,min_at,max_at) SELECT id,0,cleanup_enabled_at,cleanup_enabled_at+?,cleanup_enabled_at+? FROM artists WHERE review_status='approved' AND collection_enabled=1 AND cleanup_enabled_at IS NOT NULL`, 3*day, 3*day)
+	// Record initial enable time once so pending wakeups have a baseline without
+	// delaying ready new artists behind a multi-day grace period.
+	_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO library_cleanup_skip(artist_id,until_round,started_at,min_at,max_at) SELECT id,0,cleanup_enabled_at,cleanup_enabled_at,cleanup_enabled_at FROM artists WHERE review_status='approved' AND collection_enabled=1 AND cleanup_enabled_at IS NOT NULL`)
 	if err != nil {
 		return err
 	}
@@ -74,6 +75,7 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
       FROM artists ar LEFT JOIN library_cleanup_skip s ON s.artist_id=ar.id
       WHERE ar.review_status='approved' AND ar.collection_enabled=1 AND (
         s.pending_reason<>'' OR
+        (ar.cleanup_enabled_at IS NOT NULL AND COALESCE(s.last_batch_round,0)=0 AND COALESCE(s.until_round,0)=0) OR
         (s.started_at IS NOT NULL AND (s.max_at<=? OR (s.until_round<=? AND s.min_at<=?))) OR
         (s.started_at IS NULL AND COALESCE(s.until_round,0)<?)
       )
@@ -183,6 +185,13 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 				c.reason = "no_preview"
 			}
 		}
+		if b.enabled.Valid && b.last == 0 {
+			c.priority = true
+			c.weight += 6
+			if c.reason == "" {
+				c.reason = "new_artist"
+			}
+		}
 		if b.pending != "" {
 			c.priority = true
 			c.reason = b.pending
@@ -267,45 +276,6 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 		_, err = tx.ExecContext(ctx, `INSERT INTO library_cleanup_skip(artist_id,until_round,last_batch_round) VALUES(?,0,?) ON CONFLICT(artist_id) DO UPDATE SET last_batch_round=excluded.last_batch_round`, c.id, round)
 		if err != nil {
 			return err
-		}
-	}
-	if len(bases) == 0 {
-		// Fallback when every artist is still on cooldown: pick up to 6 oldest-cooled
-		// artists that are past the 3-day new-artist grace period and cooled at least 24h.
-		fallbackRows, err := tx.QueryContext(ctx, `SELECT ar.id
- FROM artists ar
- LEFT JOIN library_cleanup_skip s ON s.artist_id=ar.id
- WHERE ar.review_status='approved' AND ar.collection_enabled=1
-   AND (ar.cleanup_enabled_at IS NULL OR ar.cleanup_enabled_at<=?)
-   AND (s.started_at IS NULL OR s.started_at<=?)
- ORDER BY COALESCE(s.started_at,0) ASC, COALESCE(s.last_batch_round,0) ASC, ar.id ASC
- LIMIT 6`, now-3*day, now-day)
-		if err != nil {
-			return err
-		}
-		fallbackIDs := make([]int64, 0, 6)
-		for fallbackRows.Next() {
-			var id int64
-			if err = fallbackRows.Scan(&id); err != nil {
-				fallbackRows.Close()
-				return err
-			}
-			fallbackIDs = append(fallbackIDs, id)
-		}
-		err = fallbackRows.Err()
-		fallbackRows.Close()
-		if err != nil {
-			return err
-		}
-		for i, id := range fallbackIDs {
-			_, err = tx.ExecContext(ctx, `INSERT INTO library_cleanup_batch(artist_id,position,slot_type,audit_reason,trigger_ai_id) VALUES(?,?,'routine','routine',NULL)`, id, i+1)
-			if err != nil {
-				return err
-			}
-			_, err = tx.ExecContext(ctx, `INSERT INTO library_cleanup_skip(artist_id,until_round,last_batch_round) VALUES(?,0,?) ON CONFLICT(artist_id) DO UPDATE SET last_batch_round=excluded.last_batch_round`, id, round)
-			if err != nil {
-				return err
-			}
 		}
 	}
 	return nil
