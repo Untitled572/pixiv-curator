@@ -449,7 +449,7 @@ func TestLibraryCleanupNineSamplesAndOldArtworkPreviewRefresh(t *testing.T) {
 		t.Fatalf("expected 9 samples, got %d: %+v", len(samples), samples)
 	}
 	firstWindow := map[string]bool{"1001": true, "1002": true, "1003": true}
-	for i := 7; i < 9; i++ {
+	for i := 6; i < 9; i++ {
 		if samples[i].Reason != "old" || !firstWindow[samples[i].IllustID] {
 			t.Fatalf("sample[%d] expected old artwork in first prune window {1001..1003}, got %+v", i, samples[i])
 		}
@@ -467,7 +467,7 @@ func TestLibraryCleanupNineSamplesAndOldArtworkPreviewRefresh(t *testing.T) {
 		t.Fatalf("expected 9 samples after prune, got %d: %+v", len(nextSamples), nextSamples)
 	}
 	secondWindow := map[string]bool{"1004": true, "1005": true, "1006": true}
-	for i := 7; i < 9; i++ {
+	for i := 6; i < 9; i++ {
 		if nextSamples[i].Reason != "old" || !secondWindow[nextSamples[i].IllustID] {
 			t.Fatalf("nextSamples[%d] expected old artwork in second prune window {1004..1006}, got %+v", i, nextSamples[i])
 		}

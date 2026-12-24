@@ -370,7 +370,7 @@ func TestLibraryCleanupPageRatioPreviewsLatestWorkWindow(t *testing.T) {
 		t.Fatalf("four-page works should lose their current last page, removed=%d err=%v", removed, err)
 	}
 	_, refreshed, _, err := s.LibraryCleanupReview(ctx)
-	if err != nil || !reflect.DeepEqual(first.SampleIllustIDs, refreshed[0].SampleIllustIDs) {
+	if err != nil || len(refreshed[0].SampleIllustIDs) < 3 || !reflect.DeepEqual(first.SampleIllustIDs[:3], refreshed[0].SampleIllustIDs[:3]) {
 		t.Fatalf("previews changed works after removal: %+v err=%v", refreshed, err)
 	}
 	for _, sample := range refreshed[0].Samples[:3] {

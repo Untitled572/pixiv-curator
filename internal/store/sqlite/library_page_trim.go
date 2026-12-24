@@ -325,7 +325,7 @@ WHERE w.id=targets.illust_id`, id)
 }
 
 // refreshCleanupBatchOldSamples replaces the trailing old-artwork preview slots
-// in library_cleanup_batch.samples_json with up to 2 random samples from the
+// in library_cleanup_batch.samples_json with up to 3 random samples from the
 // next old-artwork pruning window while preserving earlier still-valid samples.
 func refreshCleanupBatchOldSamples(ctx context.Context, tx *sql.Tx, artistID int64) error {
 	var saved []byte
@@ -346,13 +346,13 @@ func refreshCleanupBatchOldSamples(ctx context.Context, tx *sql.Tx, artistID int
 		if sample.Reason == "old" || seen[sample.IllustID] {
 			continue
 		}
-		if len(kept) >= cleanupSampleLimit-2 {
+		if len(kept) >= cleanupSampleLimit-cleanupOldSampleCount {
 			break
 		}
 		seen[sample.IllustID] = true
 		kept = append(kept, sample)
 	}
-	nextOld, err := cleanupOldArtworkSamples(ctx, tx, artistID, min(2, cleanupSampleLimit-len(kept)), seen)
+	nextOld, err := cleanupOldArtworkSamples(ctx, tx, artistID, min(cleanupOldSampleCount, cleanupSampleLimit-len(kept)), seen)
 	if err != nil {
 		return err
 	}

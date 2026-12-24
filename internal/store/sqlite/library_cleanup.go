@@ -139,7 +139,7 @@ func cleanupItems(ctx context.Context, tx *sql.Tx, round int64) ([]domain.Librar
 			continue
 		}
 		seen := map[string]bool{}
-		oldSamples, err := cleanupOldArtworkSamples(ctx, tx, item.Artist.ID, 2, nil)
+		oldSamples, err := cleanupOldArtworkSamples(ctx, tx, item.Artist.ID, cleanupOldSampleCount, nil)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -315,8 +315,8 @@ func cleanupItems(ctx context.Context, tx *sql.Tx, round int64) ([]domain.Librar
 			item.SampleIllustIDs = append(item.SampleIllustIDs, sample.IllustID)
 			oldAdded++
 		}
-		if oldAdded < 2 && len(item.Samples) < cleanupSampleLimit {
-			moreOld, err := cleanupOldArtworkSamples(ctx, tx, item.Artist.ID, min(2-oldAdded, cleanupSampleLimit-len(item.Samples)), seen)
+		if oldAdded < cleanupOldSampleCount && len(item.Samples) < cleanupSampleLimit {
+			moreOld, err := cleanupOldArtworkSamples(ctx, tx, item.Artist.ID, min(cleanupOldSampleCount-oldAdded, cleanupSampleLimit-len(item.Samples)), seen)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -398,7 +398,10 @@ func cleanupSavedSamples(ctx context.Context, tx *sql.Tx, saved []byte) ([]domai
 	return available, nil
 }
 
-const cleanupSampleLimit = 9
+const (
+	cleanupSampleLimit    = 9
+	cleanupOldSampleCount = 3
+)
 
 func cleanupOldArtworkSamples(ctx context.Context, tx *sql.Tx, artistID int64, maxCount int, exclude map[string]bool) ([]domain.LibraryCleanupSample, error) {
 	if maxCount <= 0 {
