@@ -139,6 +139,15 @@ func cleanupItems(ctx context.Context, tx *sql.Tx, round int64) ([]domain.Librar
 			continue
 		}
 		seen := map[string]bool{}
+		oldSamples, err := cleanupOldArtworkSamples(ctx, tx, item.Artist.ID, 2, nil)
+		if err != nil {
+			return nil, nil, err
+		}
+		reservedOld := make(map[string]bool, len(oldSamples))
+		for _, sample := range oldSamples {
+			reservedOld[sample.IllustID] = true
+		}
+		mainLimit := cleanupSampleLimit - len(oldSamples)
 		isMultiPageReason := cleanupMultiPageReason(item.AuditReason)
 		if isMultiPageReason {
 			item.Samples, err = cleanupMultiPageSamples(ctx, tx, item.Artist.ID, round, item.AuditReason, 3)
@@ -152,7 +161,7 @@ func cleanupItems(ctx context.Context, tx *sql.Tx, round int64) ([]domain.Librar
 		}
 		prefix := len(item.Samples)
 		add := func(id string, page int, reason string) {
-			if len(item.Samples) >= 6 || seen[id] {
+			if len(item.Samples) >= mainLimit || seen[id] {
 				return
 			}
 			seen[id] = true
@@ -188,7 +197,7 @@ func cleanupItems(ctx context.Context, tx *sql.Tx, round int64) ([]domain.Librar
 				rows.Close()
 				return nil, nil, err
 			}
-			if len(item.Samples)-prefix < 2 && len(item.Samples) < 6 && !seen[id] {
+			if len(item.Samples)-prefix < 2 && len(item.Samples) < mainLimit && !seen[id] {
 				seen[id] = true
 				sample := domain.LibraryCleanupSample{IllustID: id, PageIndex: page, Reason: "dislike"}
 				var indices []int
@@ -234,7 +243,7 @@ func cleanupItems(ctx context.Context, tx *sql.Tx, round int64) ([]domain.Librar
 			}
 			added := 0
 			for _, sample := range extra {
-				if added >= 2 || len(item.Samples) >= 6 {
+				if added >= 2 || len(item.Samples) >= mainLimit {
 					break
 				}
 				if seen[sample.IllustID] {
@@ -247,8 +256,8 @@ func cleanupItems(ctx context.Context, tx *sql.Tx, round int64) ([]domain.Librar
 			}
 		}
 		risk := len(item.Samples) - prefix
-		recentLimit := min(3, max(0, (7-prefix-risk)/2))
-		rows, err = tx.QueryContext(ctx, `SELECT CAST(w.id AS TEXT) FROM artworks w JOIN image_pages p ON p.illust_id=w.id AND p.page_index=0 AND p.media_state='indexed' WHERE w.artist_id=? AND w.visible=1 ORDER BY COALESCE(w.published_at,0) DESC,w.id DESC,CASE WHEN w.kind='illust' THEN 0 ELSE 1 END LIMIT 6`, item.Artist.ID)
+		recentLimit := min(4, max(0, (mainLimit+1-prefix-risk)/2))
+		rows, err = tx.QueryContext(ctx, `SELECT CAST(w.id AS TEXT) FROM artworks w JOIN image_pages p ON p.illust_id=w.id AND p.page_index=0 AND p.media_state='indexed' WHERE w.artist_id=? AND w.visible=1 ORDER BY COALESCE(w.published_at,0) DESC,w.id DESC,CASE WHEN w.kind='illust' THEN 0 ELSE 1 END LIMIT 12`, item.Artist.ID)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -270,10 +279,13 @@ func cleanupItems(ctx context.Context, tx *sql.Tx, round int64) ([]domain.Librar
 			if len(item.Samples) >= prefix+risk+recentLimit {
 				break
 			}
+			if reservedOld[id] {
+				continue
+			}
 			add(id, 0, "")
 		}
 		historicalArgs := append([]any{item.Artist.ID}, args...)
-		rows, err = tx.QueryContext(ctx, `SELECT CAST(w.id AS TEXT) FROM artworks w JOIN image_pages preview ON preview.illust_id=w.id AND preview.page_index=0 AND preview.media_state='indexed' WHERE w.artist_id=? AND w.visible=1 ORDER BY CASE WHEN w.kind='illust' AND EXISTS (SELECT 1 FROM artists ar JOIN artworks a ON a.artist_id=ar.id JOIN image_pages p ON p.illust_id=a.id WHERE `+where+` AND a.id=w.id) THEN 0 ELSE 1 END,COALESCE(w.bookmarks,0) DESC,w.id DESC LIMIT 6`, historicalArgs...)
+		rows, err = tx.QueryContext(ctx, `SELECT CAST(w.id AS TEXT) FROM artworks w JOIN image_pages preview ON preview.illust_id=w.id AND preview.page_index=0 AND preview.media_state='indexed' WHERE w.artist_id=? AND w.visible=1 ORDER BY CASE WHEN w.kind='illust' AND EXISTS (SELECT 1 FROM artists ar JOIN artworks a ON a.artist_id=ar.id JOIN image_pages p ON p.illust_id=a.id WHERE `+where+` AND a.id=w.id) THEN 0 ELSE 1 END,COALESCE(w.bookmarks,0) DESC,w.id DESC LIMIT 12`, historicalArgs...)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -283,12 +295,36 @@ func cleanupItems(ctx context.Context, tx *sql.Tx, round int64) ([]domain.Librar
 				rows.Close()
 				return nil, nil, err
 			}
+			if reservedOld[id] {
+				continue
+			}
 			add(id, 0, "")
 		}
 		err = rows.Err()
 		rows.Close()
 		if err != nil {
 			return nil, nil, err
+		}
+		oldAdded := 0
+		for _, sample := range oldSamples {
+			if len(item.Samples) >= cleanupSampleLimit || seen[sample.IllustID] {
+				continue
+			}
+			seen[sample.IllustID] = true
+			item.Samples = append(item.Samples, sample)
+			item.SampleIllustIDs = append(item.SampleIllustIDs, sample.IllustID)
+			oldAdded++
+		}
+		if oldAdded < 2 && len(item.Samples) < cleanupSampleLimit {
+			moreOld, err := cleanupOldArtworkSamples(ctx, tx, item.Artist.ID, min(2-oldAdded, cleanupSampleLimit-len(item.Samples)), seen)
+			if err != nil {
+				return nil, nil, err
+			}
+			for _, sample := range moreOld {
+				seen[sample.IllustID] = true
+				item.Samples = append(item.Samples, sample)
+				item.SampleIllustIDs = append(item.SampleIllustIDs, sample.IllustID)
+			}
 		}
 		saved, err := json.Marshal(item.Samples)
 		if err != nil {
@@ -360,6 +396,64 @@ func cleanupSavedSamples(ctx context.Context, tx *sql.Tx, saved []byte) ([]domai
 		available = append(available, sample)
 	}
 	return available, nil
+}
+
+const cleanupSampleLimit = 9
+
+func cleanupOldArtworkSamples(ctx context.Context, tx *sql.Tx, artistID int64, maxCount int, exclude map[string]bool) ([]domain.LibraryCleanupSample, error) {
+	if maxCount <= 0 {
+		return nil, nil
+	}
+	var total int64
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*)
+ FROM artworks w
+ WHERE w.artist_id=? AND w.kind<>'manga' AND w.visible=1
+   AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=w.id)`, artistID).Scan(&total); err != nil {
+		return nil, err
+	}
+	if total < 2 {
+		return nil, nil
+	}
+	keep := max(int64(1), (total*9)/10)
+	rows, err := tx.QueryContext(ctx, `WITH ranked AS (
+ SELECT w.id,
+  row_number() OVER (ORDER BY COALESCE(w.published_at,0) DESC, w.id DESC) AS rn
+ FROM artworks w
+ WHERE w.artist_id=? AND w.kind<>'manga' AND w.visible=1
+   AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=w.id)
+)
+SELECT CAST(r.id AS TEXT)
+FROM ranked r
+JOIN image_pages p ON p.illust_id=r.id AND p.page_index=0 AND p.media_state='indexed'
+WHERE r.rn>?`, artistID, keep)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := make([]string, 0, max(0, int(total-keep)))
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		if exclude[id] {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rand.Shuffle(len(ids), func(i, j int) { ids[i], ids[j] = ids[j], ids[i] })
+	n := min(maxCount, len(ids))
+	out := make([]domain.LibraryCleanupSample, 0, n)
+	for _, id := range ids[:n] {
+		out = append(out, domain.LibraryCleanupSample{IllustID: id, PageIndex: 0, Reason: "old"})
+	}
+	return out, nil
 }
 
 func cleanupMultiPageSamples(ctx context.Context, tx *sql.Tx, artistID, round int64, reason string, maxCount int) ([]domain.LibraryCleanupSample, error) {

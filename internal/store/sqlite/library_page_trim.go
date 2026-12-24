@@ -224,6 +224,9 @@ WHERE id IN (SELECT id FROM drop_works)`, id, keep)
 	if err = refreshCleanupBatchReason(ctx, tx, id); err != nil {
 		return 0, 0, 0, err
 	}
+	if err = refreshCleanupBatchOldSamples(ctx, tx, id); err != nil {
+		return 0, 0, 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, 0, 0, err
 	}
@@ -319,6 +322,47 @@ WHERE w.id=targets.illust_id`, id)
 		s.RequestSelectionSnapshotRefresh()
 	}
 	return removedPages, hiddenArtworks, nil
+}
+
+// refreshCleanupBatchOldSamples replaces the trailing old-artwork preview slots
+// in library_cleanup_batch.samples_json with up to 2 random samples from the
+// next old-artwork pruning window while preserving earlier still-valid samples.
+func refreshCleanupBatchOldSamples(ctx context.Context, tx *sql.Tx, artistID int64) error {
+	var saved []byte
+	err := tx.QueryRowContext(ctx, `SELECT samples_json FROM library_cleanup_batch WHERE artist_id=?`, artistID).Scan(&saved)
+	if err == sql.ErrNoRows || len(saved) == 0 {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	current, err := cleanupSavedSamples(ctx, tx, saved)
+	if err != nil {
+		return err
+	}
+	kept := make([]domain.LibraryCleanupSample, 0, cleanupSampleLimit)
+	seen := make(map[string]bool, cleanupSampleLimit)
+	for _, sample := range current {
+		if sample.Reason == "old" || seen[sample.IllustID] {
+			continue
+		}
+		if len(kept) >= cleanupSampleLimit-2 {
+			break
+		}
+		seen[sample.IllustID] = true
+		kept = append(kept, sample)
+	}
+	nextOld, err := cleanupOldArtworkSamples(ctx, tx, artistID, min(2, cleanupSampleLimit-len(kept)), seen)
+	if err != nil {
+		return err
+	}
+	kept = append(kept, nextOld...)
+	encoded, err := json.Marshal(kept)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE library_cleanup_batch SET samples_json=? WHERE artist_id=?`, string(encoded), artistID)
+	return err
 }
 
 // refreshCleanupBatchReason clears stale priority audit reasons on the current

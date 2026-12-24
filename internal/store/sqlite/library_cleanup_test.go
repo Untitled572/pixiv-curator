@@ -411,7 +411,7 @@ func TestLibraryCleanupNonMultiPageReasonIncludesTwoMultiPageLastPreviews(t *tes
 	}
 
 	round, items, _, err := s.LibraryCleanupReview(ctx)
-	if err != nil || len(items) != 1 || len(items[0].Samples) != 6 {
+	if err != nil || len(items) != 1 || len(items[0].Samples) != 8 {
 		t.Fatalf("round=%d items=%+v err=%v", round, items, err)
 	}
 	if cleanupMultiPageReason(items[0].AuditReason) {

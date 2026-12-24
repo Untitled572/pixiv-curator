@@ -424,3 +424,52 @@ INSERT INTO artwork_preferences VALUES (101,'dislike',10);`); err != nil {
 		}
 	}
 }
+
+func TestLibraryCleanupNineSamplesAndOldArtworkPreviewRefresh(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	seedEligibleArtist(t, s, 1, "approved")
+
+	// Seed 30 artworks with published_at = id (1001..1030).
+	// First prune window (total=30, keep=27): oldest 3 works are 1001, 1002, 1003.
+	// Second prune window (total=27, keep=24): oldest 3 works are 1004, 1005, 1006.
+	for id := int64(1001); id <= 1030; id++ {
+		seedSelectionArtwork(t, s, id, 1, "safe", "non_ai", nil, 1)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE artworks SET published_at=id`); err != nil {
+		t.Fatal(err)
+	}
+
+	round, items, _, err := s.LibraryCleanupReview(ctx)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("LibraryCleanupReview: len=%d err=%v", len(items), err)
+	}
+	samples := items[0].Samples
+	if len(samples) != 9 {
+		t.Fatalf("expected 9 samples, got %d: %+v", len(samples), samples)
+	}
+	firstWindow := map[string]bool{"1001": true, "1002": true, "1003": true}
+	for i := 7; i < 9; i++ {
+		if samples[i].Reason != "old" || !firstWindow[samples[i].IllustID] {
+			t.Fatalf("sample[%d] expected old artwork in first prune window {1001..1003}, got %+v", i, samples[i])
+		}
+	}
+	// Click remove-old-artworks once: drops 1001..1003, remaining 1004..1030.
+	if before, after, _, err := s.RemoveLibraryArtistOldArtworks(ctx, 1, round); err != nil || before != 30 || after != 27 {
+		t.Fatalf("RemoveLibraryArtistOldArtworks: before=%d after=%d err=%v", before, after, err)
+	}
+	_, refreshed, _, err := s.LibraryCleanupReview(ctx)
+	if err != nil || len(refreshed) != 1 {
+		t.Fatalf("reload after old-artwork prune: len=%d err=%v", len(refreshed), err)
+	}
+	nextSamples := refreshed[0].Samples
+	if len(nextSamples) != 9 {
+		t.Fatalf("expected 9 samples after prune, got %d: %+v", len(nextSamples), nextSamples)
+	}
+	secondWindow := map[string]bool{"1004": true, "1005": true, "1006": true}
+	for i := 7; i < 9; i++ {
+		if nextSamples[i].Reason != "old" || !secondWindow[nextSamples[i].IllustID] {
+			t.Fatalf("nextSamples[%d] expected old artwork in second prune window {1004..1006}, got %+v", i, nextSamples[i])
+		}
+	}
+}

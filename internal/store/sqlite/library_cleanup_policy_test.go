@@ -160,15 +160,15 @@ func TestCleanupHistoricalSamplesUseDefaultEligibility(t *testing.T) {
 	if _, err := s.db.Exec(`UPDATE artists SET review_status='approved',collection_enabled=1 WHERE id=1`); err != nil {
 		t.Fatal(err)
 	}
-	for i := int64(1); i <= 7; i++ {
+	for i := int64(1); i <= 10; i++ {
 		id := 100 + i
 		published := now - (40+i)*day
 		rating := "safe"
 		bookmarks := i
-		if i <= 3 {
+		if i <= 4 {
 			published = now - i*day
 		}
-		if i == 4 {
+		if i == 5 {
 			rating = "r18"
 			bookmarks = 10000
 		}
@@ -183,11 +183,11 @@ func TestCleanupHistoricalSamplesUseDefaultEligibility(t *testing.T) {
 	if err != nil || len(items) != 1 {
 		t.Fatalf("items=%v err=%v", items, err)
 	}
-	if len(items[0].Samples) != 6 {
+	if len(items[0].Samples) != 9 {
 		t.Fatalf("samples=%+v", items[0].Samples)
 	}
 	for _, sample := range items[0].Samples {
-		if sample.IllustID == "104" {
+		if sample.IllustID == "105" {
 			t.Fatalf("ineligible high bookmark work outranked default eligible works: %+v", items[0].Samples)
 		}
 	}
