@@ -437,7 +437,7 @@
             trigger.disabled = false;
             list.inert = false;
             trim.textContent = "减半收录";
-            if (refresh) await loadLibraryReview();
+            if (refresh) await loadLibraryReview(false, viewingPreviousReview);
           }
         });
         trim.disabled = Number(item.summary?.pages || 0) < 2;
@@ -470,7 +470,7 @@
             trigger.disabled = false;
             list.inert = false;
             removeLastPages.textContent = "去掉末页";
-            if (refresh) await loadLibraryReview();
+            if (refresh) await loadLibraryReview(false, viewingPreviousReview);
           }
         });
         removeLastPages.title = "清理该画师当前仍有多页的插画的最后一页（可多次点击，每件至少保留 1 页）";
@@ -504,7 +504,7 @@
             trigger.disabled = false;
             list.inert = false;
             removeOld.textContent = "去除旧图";
-            if (refresh) await loadLibraryReview();
+            if (refresh) await loadLibraryReview(false, viewingPreviousReview);
           }
         });
         removeOld.disabled = Number(item.summary?.artworks || 0) < 2;
@@ -540,7 +540,7 @@
               trigger.disabled = false;
               list.inert = false;
               removeDisliked.textContent = "移除点踩";
-              if (refresh) await loadLibraryReview();
+              if (refresh) await loadLibraryReview(false, viewingPreviousReview);
             }
           });
           removeDisliked.title = "仅移除该画师已被点踩的图片页（作品剩余页为空时隐藏该作品，并清除对应点踩记录）";

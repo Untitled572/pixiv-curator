@@ -10,6 +10,44 @@ import (
 	"github.com/Untitled572/pixiv-curator/internal/domain"
 )
 
+// matchCleanupTarget verifies that artist id belongs to either the current
+// cleanup batch or the stored previous batch for expectedRound, is not kept,
+// is approved & enabled, and has no active restore job.
+func matchCleanupTarget(ctx context.Context, tx *sql.Tx, id, expectedRound int64) (string, error) {
+	var round, prevRound int64
+	if err := tx.QueryRowContext(ctx, `SELECT round,prev_round FROM library_cleanup_state WHERE id=1 AND initialized=1`).Scan(&round, &prevRound); err == sql.ErrNoRows {
+		return "", domain.ErrConflict
+	} else if err != nil {
+		return "", err
+	}
+	table := ""
+	switch expectedRound {
+	case round:
+		table = "library_cleanup_batch"
+	case prevRound:
+		if prevRound > 0 {
+			table = "library_cleanup_prev"
+		}
+	}
+	if table == "" {
+		return "", domain.ErrConflict
+	}
+	var matched int
+	err := tx.QueryRowContext(ctx, `SELECT 1
+ FROM `+table+` b JOIN artists a ON a.id=b.artist_id
+ WHERE b.artist_id=? AND b.kept=0
+ AND a.review_status='approved' AND a.collection_enabled=1
+ AND NOT EXISTS(SELECT 1 FROM jobs WHERE dedupe_key=? AND state IN ('pending','running','retry_wait','paused_auth'))`,
+		id, fmt.Sprintf("artist-restore:%d", id)).Scan(&matched)
+	if err == sql.ErrNoRows {
+		return "", domain.ErrConflict
+	}
+	if err != nil {
+		return "", err
+	}
+	return table, nil
+}
+
 // TrimLibraryArtistPages removes pagination rows without changing discovery decisions or artwork metadata.
 func (s *Store) TrimLibraryArtistPages(ctx context.Context, id, round int64) (int64, int64, error) {
 	if id <= 0 || round <= 0 {
@@ -21,17 +59,7 @@ func (s *Store) TrimLibraryArtistPages(ctx context.Context, id, round int64) (in
 	}
 	defer tx.Rollback()
 
-	var matched int
-	err = tx.QueryRowContext(ctx, `SELECT 1
- FROM library_cleanup_batch b JOIN artists a ON a.id=b.artist_id
- JOIN library_cleanup_state state ON state.id=1 AND state.initialized=1 AND state.round=?
- WHERE b.artist_id=? AND b.kept=0
- AND a.review_status='approved' AND a.collection_enabled=1
- AND NOT EXISTS(SELECT 1 FROM jobs WHERE dedupe_key=? AND state IN ('pending','running','retry_wait','paused_auth'))`,
-		round, id, fmt.Sprintf("artist-restore:%d", id)).Scan(&matched)
-	if err == sql.ErrNoRows {
-		return 0, 0, domain.ErrConflict
-	}
+	table, err := matchCleanupTarget(ctx, tx, id, round)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -64,7 +92,7 @@ UPDATE artworks SET retained_page_indices=limits.page_indices FROM limits WHERE 
 	if _, err = deleteExcludedArtistPages(ctx, tx, id, "", true); err != nil {
 		return 0, 0, err
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE library_cleanup_batch SET trimmed=1 WHERE artist_id=?`, id); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE `+table+` SET trimmed=1 WHERE artist_id=?`, id); err != nil {
 		return 0, 0, err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE artists SET trimmed_at=? WHERE id=?`, time.Now().UnixMilli(), id); err != nil {
@@ -93,17 +121,7 @@ func (s *Store) RemoveLibraryArtistLastPages(ctx context.Context, id, round int6
 	}
 	defer tx.Rollback()
 
-	var matched int
-	err = tx.QueryRowContext(ctx, `SELECT 1
- FROM library_cleanup_batch b JOIN artists a ON a.id=b.artist_id
- JOIN library_cleanup_state state ON state.id=1 AND state.initialized=1 AND state.round=?
- WHERE b.artist_id=? AND b.kept=0
- AND a.review_status='approved' AND a.collection_enabled=1
- AND NOT EXISTS(SELECT 1 FROM jobs WHERE dedupe_key=? AND state IN ('pending','running','retry_wait','paused_auth'))`,
-		round, id, fmt.Sprintf("artist-restore:%d", id)).Scan(&matched)
-	if err == sql.ErrNoRows {
-		return 0, domain.ErrConflict
-	}
+	table, err := matchCleanupTarget(ctx, tx, id, round)
 	if err != nil {
 		return 0, err
 	}
@@ -132,7 +150,7 @@ WHERE w.id=targets.illust_id`, id)
 		return 0, err
 	}
 	if removed > 0 {
-		if _, err = tx.ExecContext(ctx, `UPDATE library_cleanup_batch SET trimmed=1 WHERE artist_id=?`, id); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE `+table+` SET trimmed=1 WHERE artist_id=?`, id); err != nil {
 			return 0, err
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE artists SET trimmed_at=? WHERE id=?`, time.Now().UnixMilli(), id); err != nil {
@@ -164,17 +182,7 @@ func (s *Store) RemoveLibraryArtistOldArtworks(ctx context.Context, id, round in
 	}
 	defer tx.Rollback()
 
-	var matched int
-	err = tx.QueryRowContext(ctx, `SELECT 1
- FROM library_cleanup_batch b JOIN artists a ON a.id=b.artist_id
- JOIN library_cleanup_state state ON state.id=1 AND state.initialized=1 AND state.round=?
- WHERE b.artist_id=? AND b.kept=0
- AND a.review_status='approved' AND a.collection_enabled=1
- AND NOT EXISTS(SELECT 1 FROM jobs WHERE dedupe_key=? AND state IN ('pending','running','retry_wait','paused_auth'))`,
-		round, id, fmt.Sprintf("artist-restore:%d", id)).Scan(&matched)
-	if err == sql.ErrNoRows {
-		return 0, 0, 0, domain.ErrConflict
-	}
+	table, err := matchCleanupTarget(ctx, tx, id, round)
 	if err != nil {
 		return 0, 0, 0, err
 	}
@@ -215,7 +223,7 @@ WHERE id IN (SELECT id FROM drop_works)`, id, keep)
  AND illust_id IN (SELECT id FROM artworks WHERE artist_id=? AND kind<>'manga' AND visible=0 AND retained_page_indices='[]')`, id); err != nil {
 		return 0, 0, 0, err
 	}
-	if _, err = tx.ExecContext(ctx, `UPDATE library_cleanup_batch SET trimmed=1 WHERE artist_id=?`, id); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE `+table+` SET trimmed=1 WHERE artist_id=?`, id); err != nil {
 		return 0, 0, 0, err
 	}
 	if _, err = tx.ExecContext(ctx, `UPDATE artists SET trimmed_at=? WHERE id=?`, time.Now().UnixMilli(), id); err != nil {
@@ -224,7 +232,7 @@ WHERE id IN (SELECT id FROM drop_works)`, id, keep)
 	if err = refreshCleanupBatchReason(ctx, tx, id); err != nil {
 		return 0, 0, 0, err
 	}
-	if err = refreshCleanupBatchOldSamples(ctx, tx, id); err != nil {
+	if err = refreshCleanupBatchOldSamples(ctx, tx, table, id); err != nil {
 		return 0, 0, 0, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -248,17 +256,7 @@ func (s *Store) RemoveLibraryArtistDislikedPages(ctx context.Context, id, round 
 	}
 	defer tx.Rollback()
 
-	var matched int
-	err = tx.QueryRowContext(ctx, `SELECT 1
- FROM library_cleanup_batch b JOIN artists a ON a.id=b.artist_id
- JOIN library_cleanup_state state ON state.id=1 AND state.initialized=1 AND state.round=?
- WHERE b.artist_id=? AND b.kept=0
- AND a.review_status='approved' AND a.collection_enabled=1
- AND NOT EXISTS(SELECT 1 FROM jobs WHERE dedupe_key=? AND state IN ('pending','running','retry_wait','paused_auth'))`,
-		round, id, fmt.Sprintf("artist-restore:%d", id)).Scan(&matched)
-	if err == sql.ErrNoRows {
-		return 0, 0, domain.ErrConflict
-	}
+	table, err := matchCleanupTarget(ctx, tx, id, round)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -304,7 +302,7 @@ WHERE w.id=targets.illust_id`, id)
  AND illust_id IN (SELECT id FROM artworks WHERE artist_id=? AND kind<>'manga' AND visible=0 AND retained_page_indices='[]')`, id); err != nil {
 			return 0, 0, err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE library_cleanup_batch SET trimmed=1 WHERE artist_id=?`, id); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE `+table+` SET trimmed=1 WHERE artist_id=?`, id); err != nil {
 			return 0, 0, err
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE artists SET trimmed_at=? WHERE id=?`, time.Now().UnixMilli(), id); err != nil {
@@ -325,11 +323,11 @@ WHERE w.id=targets.illust_id`, id)
 }
 
 // refreshCleanupBatchOldSamples replaces the trailing old-artwork preview slots
-// in library_cleanup_batch.samples_json with up to 3 random samples from the
+// in the target batch table's samples_json with up to 3 random samples from the
 // next old-artwork pruning window while preserving earlier still-valid samples.
-func refreshCleanupBatchOldSamples(ctx context.Context, tx *sql.Tx, artistID int64) error {
+func refreshCleanupBatchOldSamples(ctx context.Context, tx *sql.Tx, table string, artistID int64) error {
 	var saved []byte
-	err := tx.QueryRowContext(ctx, `SELECT samples_json FROM library_cleanup_batch WHERE artist_id=?`, artistID).Scan(&saved)
+	err := tx.QueryRowContext(ctx, `SELECT samples_json FROM `+table+` WHERE artist_id=?`, artistID).Scan(&saved)
 	if err == sql.ErrNoRows || len(saved) == 0 {
 		return nil
 	}
@@ -361,15 +359,24 @@ func refreshCleanupBatchOldSamples(ctx context.Context, tx *sql.Tx, artistID int
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE library_cleanup_batch SET samples_json=? WHERE artist_id=?`, string(encoded), artistID)
+	_, err = tx.ExecContext(ctx, `UPDATE `+table+` SET samples_json=? WHERE artist_id=?`, string(encoded), artistID)
 	return err
 }
 
 // refreshCleanupBatchReason clears stale priority audit reasons on the current
-// review batch when a trim/prune operation removes the triggering condition.
+// and previous review batches when a trim/prune operation removes the triggering condition.
 func refreshCleanupBatchReason(ctx context.Context, tx *sql.Tx, artistID int64) error {
+	for _, table := range []string{"library_cleanup_batch", "library_cleanup_prev"} {
+		if err := refreshCleanupTableReason(ctx, tx, table, artistID); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func refreshCleanupTableReason(ctx context.Context, tx *sql.Tx, table string, artistID int64) error {
 	var reason string
-	err := tx.QueryRowContext(ctx, `SELECT audit_reason FROM library_cleanup_batch WHERE artist_id=?`, artistID).Scan(&reason)
+	err := tx.QueryRowContext(ctx, `SELECT audit_reason FROM `+table+` WHERE artist_id=?`, artistID).Scan(&reason)
 	if err == sql.ErrNoRows || reason == "" || reason == "routine" {
 		return nil
 	}
@@ -428,7 +435,7 @@ func refreshCleanupBatchReason(ctx context.Context, tx *sql.Tx, artistID int64) 
 		stillValid = hasAI
 	}
 	if !stillValid {
-		if _, err := tx.ExecContext(ctx, `UPDATE library_cleanup_batch SET slot_type='routine', audit_reason='routine', trigger_ai_id=NULL WHERE artist_id=?`, artistID); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE `+table+` SET slot_type='routine', audit_reason='routine', trigger_ai_id=NULL WHERE artist_id=?`, artistID); err != nil {
 			return err
 		}
 	}

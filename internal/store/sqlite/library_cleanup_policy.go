@@ -101,7 +101,9 @@ func selectCleanupBatchCandidates(ctx context.Context, tx *sql.Tx, round, now in
       SELECT ar.id,ar.cleanup_enabled_at,ar.last_synced_at,COALESCE(s.last_batch_round,0) AS last_batch_round,
         COALESCE(s.pending_reason,'') AS pending_reason,s.pending_ai_id
       FROM artists ar LEFT JOIN library_cleanup_skip s ON s.artist_id=ar.id
-      WHERE ar.review_status='approved' AND ar.collection_enabled=1 AND (
+      WHERE ar.review_status='approved' AND ar.collection_enabled=1
+        AND NOT EXISTS(SELECT 1 FROM jobs j WHERE j.dedupe_key=('artist-restore:' || ar.id) AND j.state IN ('pending','running','retry_wait','paused_auth'))
+        AND (
         s.pending_reason='new_dislikes' OR
         (ar.cleanup_enabled_at IS NOT NULL AND COALESCE(s.last_batch_round,0)=0 AND COALESCE(s.until_round,0)=0) OR
         (s.started_at IS NOT NULL AND s.min_at<=?) OR

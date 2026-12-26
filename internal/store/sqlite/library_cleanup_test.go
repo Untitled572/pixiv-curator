@@ -599,3 +599,36 @@ func TestLibraryCleanupPrefetchConsumedByNext(t *testing.T) {
 		}
 	}
 }
+
+func TestLibraryCleanupSkipsArtistsWithActiveRestoreJobsAndAllowsPrevTrim(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	// Artist 1: has active restore job -> must be excluded from cleanup review.
+	// Artist 2: normal ready artist with 4 pages -> enters round 1, advances to round 2, and can be trimmed from previous batch.
+	seedEligibleArtist(t, s, 1, "approved")
+	seedEligibleArtist(t, s, 2, "approved")
+	seedSelectionArtwork(t, s, 101, 1, "safe", "non_ai", nil, 2)
+	seedSelectionArtwork(t, s, 201, 2, "safe", "non_ai", nil, 4)
+
+	// Trigger an active restore job for artist 1 through the real RestoreLibraryArtistPages flow.
+	if _, err := s.db.ExecContext(ctx, `UPDATE artworks SET retained_page_indices='[0]' WHERE id=101`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RestoreLibraryArtistPages(ctx, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	round1, items, _, err := s.LibraryCleanupReview(ctx)
+	if err != nil || len(items) != 1 || items[0].Artist.ID != 2 {
+		t.Fatalf("expected only artist 2 (artist 1 is restoring), got %+v err=%v", items, err)
+	}
+	round2, _, _, err := s.NextLibraryCleanup(ctx, round1)
+	if err != nil || round2 != round1+1 {
+		t.Fatalf("NextLibraryCleanup: round2=%d err=%v", round2, err)
+	}
+	// Trim artist 2 from the previous batch (round1) should succeed instead of returning ErrConflict.
+	before, after, err := s.TrimLibraryArtistPages(ctx, 2, round1)
+	if err != nil || before != 4 || after != 2 {
+		t.Fatalf("TrimLibraryArtistPages on previous batch: before=%d after=%d err=%v", before, after, err)
+	}
+}
