@@ -31,6 +31,12 @@ type Store struct {
 	adminReadDB              *sql.DB
 	hookMu                   sync.RWMutex
 	previewPurgeHook         func([]string) error
+	cleanupPrefetchMu        sync.Mutex
+	cleanupPrefetchCancel    context.CancelFunc
+	cleanupPrefetchWG        sync.WaitGroup
+	cleanupPrefetchForRound  int64
+	cleanupPrefetchRunning   bool
+	cleanupPrefetch          *cleanupNextPrefetch
 }
 
 func Open(ctx context.Context, path string) (*Store, error) {
@@ -97,7 +103,10 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	return s, nil
 }
 
-func (s *Store) Close() error                   { return errors.Join(s.adminReadDB.Close(), s.db.Close()) }
+func (s *Store) Close() error {
+	s.stopCleanupPrefetch()
+	return errors.Join(s.adminReadDB.Close(), s.db.Close())
+}
 func (s *Store) Ping(ctx context.Context) error { return s.db.PingContext(ctx) }
 
 // Migrate rejects unknown or non-contiguous versions before applying any change.

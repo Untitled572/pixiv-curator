@@ -28,9 +28,16 @@ type cleanupCandidate struct {
 	pending  bool
 }
 
+type selectedCleanupSlot struct {
+	artistID    int64
+	position    int
+	slotType    string
+	auditReason string
+	triggerAIID sql.NullInt64
+}
+
 func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 	now := time.Now().UnixMilli()
-	day := int64((24 * time.Hour) / time.Millisecond)
 	// Record initial enable time once so pending wakeups have a baseline without
 	// delaying ready new artists behind a multi-day grace period.
 	_, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO library_cleanup_skip(artist_id,until_round,started_at,min_at,max_at) SELECT id,0,cleanup_enabled_at,cleanup_enabled_at,cleanup_enabled_at FROM artists WHERE review_status='approved' AND collection_enabled=1 AND cleanup_enabled_at IS NOT NULL`)
@@ -54,9 +61,28 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 	if err != nil {
 		return err
 	}
-	rules, err := defaultSelectionRulesInTx(ctx, tx)
+	picked, err := selectCleanupBatchCandidates(ctx, tx, round, now, nil)
 	if err != nil {
 		return err
+	}
+	for _, slot := range picked {
+		_, err = tx.ExecContext(ctx, `INSERT INTO library_cleanup_batch(artist_id,position,slot_type,audit_reason,trigger_ai_id) VALUES(?,?,?,?,?)`, slot.artistID, slot.position, slot.slotType, slot.auditReason, slot.triggerAIID)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO library_cleanup_skip(artist_id,until_round,last_batch_round) VALUES(?,0,?) ON CONFLICT(artist_id) DO UPDATE SET last_batch_round=excluded.last_batch_round`, slot.artistID, round)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func selectCleanupBatchCandidates(ctx context.Context, tx *sql.Tx, round, now int64, exclude map[int64]bool) ([]selectedCleanupSlot, error) {
+	day := int64((24 * time.Hour) / time.Millisecond)
+	rules, err := defaultSelectionRulesInTx(ctx, tx)
+	if err != nil {
+		return nil, err
 	}
 	// Include both default supply and the explicit R18 branch in the same work count.
 	for _, rating := range []string{"r18", "r18g"} {
@@ -66,30 +92,30 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 	}
 	where, args, err := selectionWhere(rules, 0, "", nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	queryArgs := append([]any{now, round}, args...)
 	cutoff := now - 30*day
-	queryArgs = append(queryArgs, cutoff, cutoff)
+	queryArgs = append(queryArgs, cutoff)
 	rows, err := tx.QueryContext(ctx, `WITH candidates AS MATERIALIZED (
       SELECT ar.id,ar.cleanup_enabled_at,ar.last_synced_at,COALESCE(s.last_batch_round,0) AS last_batch_round,
         COALESCE(s.pending_reason,'') AS pending_reason,s.pending_ai_id
       FROM artists ar LEFT JOIN library_cleanup_skip s ON s.artist_id=ar.id
       WHERE ar.review_status='approved' AND ar.collection_enabled=1 AND (
-        s.pending_reason<>'' OR
+        s.pending_reason='new_dislikes' OR
         (ar.cleanup_enabled_at IS NOT NULL AND COALESCE(s.last_batch_round,0)=0 AND COALESCE(s.until_round,0)=0) OR
         (s.started_at IS NOT NULL AND s.min_at<=?) OR
         (s.started_at IS NULL AND COALESCE(s.until_round,0)<?)
       )
     ), work_stats AS (
-      SELECT a.artist_id,a.published_at,a.ai_status,
+      SELECT a.artist_id,
         COUNT(p.illust_id) AS pages,SUM(CASE WHEN p.page_index=0 THEN 1 ELSE 0 END) AS previews,
         MAX(CASE WHEN `+where+` THEN 1 ELSE 0 END) AS qualified
       FROM candidates c CROSS JOIN artworks a INDEXED BY artworks_artist ON a.artist_id=c.id JOIN artists ar ON ar.id=c.id
       LEFT JOIN image_pages p ON p.illust_id=a.id AND p.media_state='indexed'
       WHERE a.visible=1 AND a.kind<>'manga' GROUP BY a.id
     ), artwork_stats AS (
-      SELECT artist_id,COUNT(*) AS total,SUM(ai_status='ai' AND published_at>=?) AS recent_ai,
+      SELECT artist_id,COUNT(*) AS total,
         SUM(pages) AS pages,SUM(previews) AS previews,SUM(qualified) AS qualified
       FROM work_stats GROUP BY artist_id
     ), feedback_stats AS (
@@ -100,7 +126,7 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
         AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=f.illust_id AND p.page_index=f.page_index AND p.media_state='indexed')
       GROUP BY w.artist_id
     ) SELECT c.id,c.cleanup_enabled_at,c.last_synced_at,c.last_batch_round,c.pending_reason,c.pending_ai_id,
-      COALESCE(ast.total,0),COALESCE(ast.recent_ai,0),COALESCE(ast.pages,0),COALESCE(ast.previews,0),COALESCE(fs.likes,0),COALESCE(fs.dislikes,0),COALESCE(fs.recent_dislikes,0),COALESCE(ast.qualified,0),
+      COALESCE(ast.total,0),COALESCE(ast.pages,0),COALESCE(ast.previews,0),COALESCE(fs.likes,0),COALESCE(fs.dislikes,0),COALESCE(fs.recent_dislikes,0),COALESCE(ast.qualified,0),
       (SELECT CASE WHEN count(*)>=10 THEN 2*sum(page_count IN (2,3))>count(*) ELSE 0 END
         FROM (SELECT w.page_count FROM artworks w INDEXED BY artworks_artist
               WHERE w.artist_id=c.id AND w.visible=1 AND w.kind='illust'
@@ -108,33 +134,36 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
               ORDER BY w.published_at DESC,w.id DESC LIMIT 100)) AS mostly_short
       FROM candidates c LEFT JOIN artwork_stats ast ON ast.artist_id=c.id LEFT JOIN feedback_stats fs ON fs.artist_id=c.id`, queryArgs...)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	type base struct {
-		id                                                                           int64
-		enabled, synced, ai                                                          sql.NullInt64
-		last                                                                         int64
-		pending                                                                      string
-		total, recentAI, pages, previews, likes, dislikes, recentDislikes, qualified int64
-		mostlyShort                                                                  bool
+		id                                                                 int64
+		enabled, synced, ai                                                sql.NullInt64
+		last                                                               int64
+		pending                                                            string
+		total, pages, previews, likes, dislikes, recentDislikes, qualified int64
+		mostlyShort                                                        bool
 	}
 	bases := []base{}
 	for rows.Next() {
 		var b base
-		if err = rows.Scan(&b.id, &b.enabled, &b.synced, &b.last, &b.pending, &b.ai, &b.total, &b.recentAI, &b.pages, &b.previews, &b.likes, &b.dislikes, &b.recentDislikes, &b.qualified, &b.mostlyShort); err != nil {
+		if err = rows.Scan(&b.id, &b.enabled, &b.synced, &b.last, &b.pending, &b.ai, &b.total, &b.pages, &b.previews, &b.likes, &b.dislikes, &b.recentDislikes, &b.qualified, &b.mostlyShort); err != nil {
 			rows.Close()
-			return err
+			return nil, err
+		}
+		if exclude[b.id] {
+			continue
 		}
 		bases = append(bases, b)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	candidates := []cleanupCandidate{}
 	for _, b := range bases {
-		total, pages, previews, likes, dislikes, recentDislikes, recentAI, qualified := b.total, b.pages, b.previews, b.likes, b.dislikes, b.recentDislikes, b.recentAI, b.qualified
+		total, pages, previews, likes, dislikes, recentDislikes, qualified := b.total, b.pages, b.previews, b.likes, b.dislikes, b.recentDislikes, b.qualified
 		if b.enabled.Valid && !(b.synced.Valid && b.synced.Int64 >= b.enabled.Int64) && previews < 3 {
 			continue
 		}
@@ -144,7 +173,7 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 			c.reason = "dislikes"
 			c.weight += math.Min(8, float64(dislikes)*3)
 		}
-		if b.mostlyShort {
+		if b.mostlyShort && pages > 100 {
 			c.priority = true
 			c.weight += 1.5
 			if c.reason == "" {
@@ -170,13 +199,6 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 			c.weight += 2.5
 			if c.reason == "" {
 				c.reason = "low_availability"
-			}
-		}
-		if recentAI > 0 || b.pending == "new_ai" || (b.pending != "" && b.ai.Valid) {
-			c.priority = true
-			c.weight += 2.5
-			if c.reason == "" {
-				c.reason = "recent_ai"
 			}
 		}
 		if b.enabled.Valid && now-b.enabled.Int64 >= 30*day && previews == 0 {
@@ -205,11 +227,12 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 		}
 		candidates = append(candidates, c)
 	}
-	// Weighted sampling without replacement, capped at four priority slots.
-	choose := func(priority, allowMultiPage bool) int {
+	// Weighted sampling without replacement: all 6 slots may be priority slots,
+	// with no per-category cap; remaining slots fall back to routine artists.
+	choose := func(priority bool) int {
 		total := 0.0
 		for _, c := range candidates {
-			if (allowMultiPage || !cleanupMultiPageReason(c.reason)) && ((priority && c.priority) || (!priority && !c.pending)) {
+			if (priority && c.priority) || (!priority && !c.pending) {
 				if priority {
 					total += c.weight
 				} else {
@@ -226,7 +249,7 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 		}
 		pick := rand.Float64() * total
 		for i, c := range candidates {
-			if (!allowMultiPage && cleanupMultiPageReason(c.reason)) || (priority && !c.priority) || (!priority && c.pending) {
+			if (priority && !c.priority) || (!priority && c.pending) {
 				continue
 			}
 			w := c.weight
@@ -244,17 +267,13 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 		}
 		return -1
 	}
-	multiPageReasons := 0
+	picked := make([]selectedCleanupSlot, 0, 6)
 	for pos := 1; pos <= 6; pos++ {
-		priority := pos <= 4
-		allowMultiPage := multiPageReasons < 2
-		idx := choose(priority, allowMultiPage)
-		if idx < 0 && priority {
+		priority := true
+		idx := choose(true)
+		if idx < 0 {
 			priority = false
-			idx = choose(false, allowMultiPage)
-		}
-		if idx < 0 && !allowMultiPage {
-			idx = choose(false, true)
+			idx = choose(false)
 		}
 		if idx < 0 {
 			break
@@ -266,20 +285,16 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 		if priority {
 			slot = "priority"
 			reason = c.reason
-			if cleanupMultiPageReason(reason) {
-				multiPageReasons++
-			}
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO library_cleanup_batch(artist_id,position,slot_type,audit_reason,trigger_ai_id) VALUES(?,?,?,?,?)`, c.id, pos, slot, reason, c.aiID)
-		if err != nil {
-			return err
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO library_cleanup_skip(artist_id,until_round,last_batch_round) VALUES(?,0,?) ON CONFLICT(artist_id) DO UPDATE SET last_batch_round=excluded.last_batch_round`, c.id, round)
-		if err != nil {
-			return err
-		}
+		picked = append(picked, selectedCleanupSlot{
+			artistID:    c.id,
+			position:    pos,
+			slotType:    slot,
+			auditReason: reason,
+			triggerAIID: c.aiID,
+		})
 	}
-	return nil
+	return picked, nil
 }
 func cleanupCooldownDays(activeArtists int64, kept bool) int64 {
 	if kept {

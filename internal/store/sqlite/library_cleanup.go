@@ -141,193 +141,12 @@ func cleanupItems(ctx context.Context, tx *sql.Tx, round int64) ([]domain.Librar
 			}
 			continue
 		}
-		seen := map[string]bool{}
-		oldSamples, err := cleanupOldArtworkSamples(ctx, tx, item.Artist.ID, cleanupOldSampleCount, nil)
+		item.Samples, err = buildCleanupArtistSamples(ctx, tx, item.Artist.ID, round, item.AuditReason, triggers[item.Artist.ID], where, args)
 		if err != nil {
 			return nil, nil, err
 		}
-		reservedOld := make(map[string]bool, len(oldSamples))
-		for _, sample := range oldSamples {
-			reservedOld[sample.IllustID] = true
-		}
-		mainLimit := cleanupSampleLimit - len(oldSamples)
-		isMultiPageReason := cleanupMultiPageReason(item.AuditReason)
-		if isMultiPageReason {
-			item.Samples, err = cleanupMultiPageSamples(ctx, tx, item.Artist.ID, round, item.AuditReason, 3)
-			if err != nil {
-				return nil, nil, err
-			}
-			for _, sample := range item.Samples {
-				item.SampleIllustIDs = append(item.SampleIllustIDs, sample.IllustID)
-				seen[sample.IllustID] = true
-			}
-		}
-		prefix := len(item.Samples)
-		add := func(id string, page int, reason string) {
-			if len(item.Samples) >= mainLimit || seen[id] {
-				return
-			}
-			seen[id] = true
-			item.Samples = append(item.Samples, domain.LibraryCleanupSample{IllustID: id, PageIndex: page, Reason: reason})
-			item.SampleIllustIDs = append(item.SampleIllustIDs, id)
-		}
-		if trigger := triggers[item.Artist.ID]; trigger.Valid {
-			var id string
-			err = tx.QueryRowContext(ctx, `SELECT CAST(w.id AS TEXT) FROM artworks w JOIN image_pages p ON p.illust_id=w.id AND p.page_index=0 AND p.media_state='indexed' WHERE w.id=? AND w.visible=1`, trigger.Int64).Scan(&id)
-			if err == nil {
-				add(id, 0, "ai")
-			} else if err != sql.ErrNoRows {
-				return nil, nil, err
-			}
-		}
-		// Prefer the exact disliked page; one sample per work.
-		rows, err = tx.QueryContext(ctx, `SELECT CAST(w.id AS TEXT), f.page_index, w.page_count,
-  (SELECT json_group_array(p2.page_index ORDER BY p2.page_index)
-   FROM image_pages p2 WHERE p2.illust_id=w.id AND p2.media_state='indexed' AND p2.page_index<w.page_count)
- FROM artworks w
- JOIN image_feedback f ON f.illust_id=w.id AND f.value='dislike'
- JOIN image_pages p ON p.illust_id=f.illust_id AND p.page_index=f.page_index AND p.media_state='indexed'
- WHERE w.artist_id=? AND w.visible=1
- ORDER BY f.updated_at DESC,w.id DESC`, item.Artist.ID)
-		if err != nil {
-			return nil, nil, err
-		}
-		for rows.Next() {
-			var id string
-			var page, pageCount int
-			var rawPages []byte
-			if err = rows.Scan(&id, &page, &pageCount, &rawPages); err != nil {
-				rows.Close()
-				return nil, nil, err
-			}
-			if len(item.Samples)-prefix < 2 && len(item.Samples) < mainLimit && !seen[id] {
-				seen[id] = true
-				sample := domain.LibraryCleanupSample{IllustID: id, PageIndex: page, Reason: "dislike"}
-				var indices []int
-				if len(rawPages) > 0 && json.Unmarshal(rawPages, &indices) == nil && pageCount > 1 && len(indices) > 1 {
-					sample.PageCount = pageCount
-					sample.PageIndices = indices
-				}
-				item.Samples = append(item.Samples, sample)
-				item.SampleIllustIDs = append(item.SampleIllustIDs, id)
-			}
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, nil, err
-		}
-		if len(item.Samples)-prefix < 2 && (len(item.Samples) == prefix || item.Samples[prefix].Reason != "ai") {
-			rows, err = tx.QueryContext(ctx, `SELECT CAST(w.id AS TEXT) FROM artworks w JOIN image_pages p ON p.illust_id=w.id AND p.page_index=0 AND p.media_state='indexed' WHERE w.artist_id=? AND w.visible=1 AND w.ai_status='ai' AND w.published_at>=? ORDER BY w.published_at DESC,w.id DESC`, item.Artist.ID, time.Now().Add(-30*24*time.Hour).UnixMilli())
-			if err != nil {
-				return nil, nil, err
-			}
-			for rows.Next() {
-				var id string
-				if err = rows.Scan(&id); err != nil {
-					rows.Close()
-					return nil, nil, err
-				}
-				if !seen[id] {
-					add(id, 0, "ai")
-					break
-				}
-			}
-			err = rows.Err()
-			rows.Close()
-			if err != nil {
-				return nil, nil, err
-			}
-		}
-		if !isMultiPageReason {
-			extra, err := cleanupMultiPageSamples(ctx, tx, item.Artist.ID, round, cleanupPageRatioReason, 6)
-			if err != nil {
-				return nil, nil, err
-			}
-			added := 0
-			for _, sample := range extra {
-				if added >= 2 || len(item.Samples) >= mainLimit {
-					break
-				}
-				if seen[sample.IllustID] {
-					continue
-				}
-				seen[sample.IllustID] = true
-				item.Samples = append(item.Samples, sample)
-				item.SampleIllustIDs = append(item.SampleIllustIDs, sample.IllustID)
-				added++
-			}
-		}
-		risk := len(item.Samples) - prefix
-		recentLimit := min(4, max(0, (mainLimit+1-prefix-risk)/2))
-		rows, err = tx.QueryContext(ctx, `SELECT CAST(w.id AS TEXT) FROM artworks w JOIN image_pages p ON p.illust_id=w.id AND p.page_index=0 AND p.media_state='indexed' WHERE w.artist_id=? AND w.visible=1 ORDER BY COALESCE(w.published_at,0) DESC,w.id DESC,CASE WHEN w.kind='illust' THEN 0 ELSE 1 END LIMIT 12`, item.Artist.ID)
-		if err != nil {
-			return nil, nil, err
-		}
-		recent := []string{}
-		for rows.Next() {
-			var id string
-			if err = rows.Scan(&id); err != nil {
-				rows.Close()
-				return nil, nil, err
-			}
-			recent = append(recent, id)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, nil, err
-		}
-		for _, id := range recent {
-			if len(item.Samples) >= prefix+risk+recentLimit {
-				break
-			}
-			if reservedOld[id] {
-				continue
-			}
-			add(id, 0, "")
-		}
-		historicalArgs := append([]any{item.Artist.ID}, args...)
-		rows, err = tx.QueryContext(ctx, `SELECT CAST(w.id AS TEXT) FROM artworks w JOIN image_pages preview ON preview.illust_id=w.id AND preview.page_index=0 AND preview.media_state='indexed' WHERE w.artist_id=? AND w.visible=1 ORDER BY CASE WHEN w.kind='illust' AND EXISTS (SELECT 1 FROM artists ar JOIN artworks a ON a.artist_id=ar.id JOIN image_pages p ON p.illust_id=a.id WHERE `+where+` AND a.id=w.id) THEN 0 ELSE 1 END,COALESCE(w.bookmarks,0) DESC,w.id DESC LIMIT 12`, historicalArgs...)
-		if err != nil {
-			return nil, nil, err
-		}
-		for rows.Next() {
-			var id string
-			if err = rows.Scan(&id); err != nil {
-				rows.Close()
-				return nil, nil, err
-			}
-			if reservedOld[id] {
-				continue
-			}
-			add(id, 0, "")
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, nil, err
-		}
-		oldAdded := 0
-		for _, sample := range oldSamples {
-			if len(item.Samples) >= cleanupSampleLimit || seen[sample.IllustID] {
-				continue
-			}
-			seen[sample.IllustID] = true
-			item.Samples = append(item.Samples, sample)
+		for _, sample := range item.Samples {
 			item.SampleIllustIDs = append(item.SampleIllustIDs, sample.IllustID)
-			oldAdded++
-		}
-		if oldAdded < cleanupOldSampleCount && len(item.Samples) < cleanupSampleLimit {
-			moreOld, err := cleanupOldArtworkSamples(ctx, tx, item.Artist.ID, min(cleanupOldSampleCount-oldAdded, cleanupSampleLimit-len(item.Samples)), seen)
-			if err != nil {
-				return nil, nil, err
-			}
-			for _, sample := range moreOld {
-				seen[sample.IllustID] = true
-				item.Samples = append(item.Samples, sample)
-				item.SampleIllustIDs = append(item.SampleIllustIDs, sample.IllustID)
-			}
 		}
 		saved, err := json.Marshal(item.Samples)
 		if err != nil {
@@ -341,6 +160,193 @@ func cleanupItems(ctx context.Context, tx *sql.Tx, round int64) ([]domain.Librar
 		}
 	}
 	return items, kept, nil
+}
+
+func buildCleanupArtistSamples(ctx context.Context, tx *sql.Tx, artistID, round int64, auditReason string, trigger sql.NullInt64, where string, args []any) ([]domain.LibraryCleanupSample, error) {
+	samples := []domain.LibraryCleanupSample{}
+	seen := map[string]bool{}
+	oldSamples, err := cleanupOldArtworkSamples(ctx, tx, artistID, cleanupOldSampleCount, nil)
+	if err != nil {
+		return nil, err
+	}
+	reservedOld := make(map[string]bool, len(oldSamples))
+	for _, sample := range oldSamples {
+		reservedOld[sample.IllustID] = true
+	}
+	mainLimit := cleanupSampleLimit - len(oldSamples)
+	isMultiPageReason := cleanupMultiPageReason(auditReason)
+	if isMultiPageReason {
+		samples, err = cleanupMultiPageSamples(ctx, tx, artistID, round, auditReason, 3)
+		if err != nil {
+			return nil, err
+		}
+		for _, sample := range samples {
+			seen[sample.IllustID] = true
+		}
+	}
+	prefix := len(samples)
+	add := func(id string, page int, reason string) {
+		if len(samples) >= mainLimit || seen[id] {
+			return
+		}
+		seen[id] = true
+		samples = append(samples, domain.LibraryCleanupSample{IllustID: id, PageIndex: page, Reason: reason})
+	}
+	if trigger.Valid {
+		var id string
+		err = tx.QueryRowContext(ctx, `SELECT CAST(w.id AS TEXT) FROM artworks w JOIN image_pages p ON p.illust_id=w.id AND p.page_index=0 AND p.media_state='indexed' WHERE w.id=? AND w.visible=1`, trigger.Int64).Scan(&id)
+		if err == nil {
+			add(id, 0, "ai")
+		} else if err != sql.ErrNoRows {
+			return nil, err
+		}
+	}
+	// Prefer the exact disliked page; one sample per work.
+	rows, err := tx.QueryContext(ctx, `SELECT CAST(w.id AS TEXT), f.page_index, w.page_count,
+  (SELECT json_group_array(p2.page_index ORDER BY p2.page_index)
+   FROM image_pages p2 WHERE p2.illust_id=w.id AND p2.media_state='indexed' AND p2.page_index<w.page_count)
+ FROM artworks w
+ JOIN image_feedback f ON f.illust_id=w.id AND f.value='dislike'
+ JOIN image_pages p ON p.illust_id=f.illust_id AND p.page_index=f.page_index AND p.media_state='indexed'
+ WHERE w.artist_id=? AND w.visible=1
+ ORDER BY f.updated_at DESC,w.id DESC`, artistID)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var id string
+		var page, pageCount int
+		var rawPages []byte
+		if err = rows.Scan(&id, &page, &pageCount, &rawPages); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if len(samples)-prefix < 2 && len(samples) < mainLimit && !seen[id] {
+			seen[id] = true
+			sample := domain.LibraryCleanupSample{IllustID: id, PageIndex: page, Reason: "dislike"}
+			var indices []int
+			if len(rawPages) > 0 && json.Unmarshal(rawPages, &indices) == nil && pageCount > 1 && len(indices) > 1 {
+				sample.PageCount = pageCount
+				sample.PageIndices = indices
+			}
+			samples = append(samples, sample)
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	if len(samples)-prefix < 2 && (len(samples) == prefix || samples[prefix].Reason != "ai") {
+		rows, err = tx.QueryContext(ctx, `SELECT CAST(w.id AS TEXT) FROM artworks w JOIN image_pages p ON p.illust_id=w.id AND p.page_index=0 AND p.media_state='indexed' WHERE w.artist_id=? AND w.visible=1 AND w.ai_status='ai' AND w.published_at>=? ORDER BY w.published_at DESC,w.id DESC`, artistID, time.Now().Add(-30*24*time.Hour).UnixMilli())
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id string
+			if err = rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if !seen[id] {
+				add(id, 0, "ai")
+				break
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !isMultiPageReason {
+		extra, err := cleanupMultiPageSamples(ctx, tx, artistID, round, cleanupPageRatioReason, 6)
+		if err != nil {
+			return nil, err
+		}
+		added := 0
+		for _, sample := range extra {
+			if added >= 2 || len(samples) >= mainLimit {
+				break
+			}
+			if seen[sample.IllustID] {
+				continue
+			}
+			seen[sample.IllustID] = true
+			samples = append(samples, sample)
+			added++
+		}
+	}
+	risk := len(samples) - prefix
+	recentLimit := min(4, max(0, (mainLimit+1-prefix-risk)/2))
+	rows, err = tx.QueryContext(ctx, `SELECT CAST(w.id AS TEXT) FROM artworks w JOIN image_pages p ON p.illust_id=w.id AND p.page_index=0 AND p.media_state='indexed' WHERE w.artist_id=? AND w.visible=1 ORDER BY COALESCE(w.published_at,0) DESC,w.id DESC,CASE WHEN w.kind='illust' THEN 0 ELSE 1 END LIMIT 12`, artistID)
+	if err != nil {
+		return nil, err
+	}
+	recent := []string{}
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		recent = append(recent, id)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range recent {
+		if len(samples) >= prefix+risk+recentLimit {
+			break
+		}
+		if reservedOld[id] {
+			continue
+		}
+		add(id, 0, "")
+	}
+	historicalArgs := append([]any{artistID}, args...)
+	rows, err = tx.QueryContext(ctx, `SELECT CAST(w.id AS TEXT) FROM artworks w JOIN image_pages preview ON preview.illust_id=w.id AND preview.page_index=0 AND preview.media_state='indexed' WHERE w.artist_id=? AND w.visible=1 ORDER BY CASE WHEN w.kind='illust' AND EXISTS (SELECT 1 FROM artists ar JOIN artworks a ON a.artist_id=ar.id JOIN image_pages p ON p.illust_id=a.id WHERE `+where+` AND a.id=w.id) THEN 0 ELSE 1 END,COALESCE(w.bookmarks,0) DESC,w.id DESC LIMIT 12`, historicalArgs...)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var id string
+		if err = rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if reservedOld[id] {
+			continue
+		}
+		add(id, 0, "")
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	oldAdded := 0
+	for _, sample := range oldSamples {
+		if len(samples) >= cleanupSampleLimit || seen[sample.IllustID] {
+			continue
+		}
+		seen[sample.IllustID] = true
+		samples = append(samples, sample)
+		oldAdded++
+	}
+	if oldAdded < cleanupOldSampleCount && len(samples) < cleanupSampleLimit {
+		moreOld, err := cleanupOldArtworkSamples(ctx, tx, artistID, min(cleanupOldSampleCount-oldAdded, cleanupSampleLimit-len(samples)), seen)
+		if err != nil {
+			return nil, err
+		}
+		for _, sample := range moreOld {
+			seen[sample.IllustID] = true
+			samples = append(samples, sample)
+		}
+	}
+	return samples, nil
 }
 
 func cleanupSavedSamples(ctx context.Context, tx *sql.Tx, saved []byte) ([]domain.LibraryCleanupSample, error) {
@@ -568,6 +574,7 @@ func (s *Store) NextLibraryCleanup(ctx context.Context, expected int64) (int64, 
 	if expected <= 0 {
 		return 0, nil, nil, domain.ErrInvalid
 	}
+	prefetched := s.takeCleanupPrefetch(expected)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, nil, nil, err
@@ -581,18 +588,33 @@ func (s *Store) NextLibraryCleanup(ctx context.Context, expected int64) (int64, 
 	if !initialized || round != expected {
 		return 0, nil, nil, domain.ErrConflict
 	}
+	// Persist only the single immediately preceding batch for "back to previous".
+	if _, err = tx.ExecContext(ctx, `DELETE FROM library_cleanup_prev`); err != nil {
+		return 0, nil, nil, err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO library_cleanup_prev(artist_id,position,kept,trimmed,slot_type,audit_reason,trigger_ai_id,samples_json)
+ SELECT artist_id,position,kept,trimmed,slot_type,audit_reason,trigger_ai_id,samples_json FROM library_cleanup_batch`); err != nil {
+		return 0, nil, nil, err
+	}
 	if err = coolCleanupBatch(ctx, tx, round); err != nil {
 		return 0, nil, nil, err
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM library_cleanup_batch`); err != nil {
 		return 0, nil, nil, err
 	}
+	prevRound := round
 	round++
-	if _, err = tx.ExecContext(ctx, `UPDATE library_cleanup_state SET round=? WHERE id=1`, round); err != nil {
+	if _, err = tx.ExecContext(ctx, `UPDATE library_cleanup_state SET round=?,prev_round=? WHERE id=1`, round, prevRound); err != nil {
 		return 0, nil, nil, err
 	}
-	if err = fillCleanupBatch(ctx, tx, round); err != nil {
+	usedPrefetch, err := applyPrefetchedCleanupBatch(ctx, tx, round, prefetched)
+	if err != nil {
 		return 0, nil, nil, err
+	}
+	if !usedPrefetch {
+		if err = fillCleanupBatch(ctx, tx, round); err != nil {
+			return 0, nil, nil, err
+		}
 	}
 	items, kept, err := cleanupItems(ctx, tx, round)
 	if err != nil {
@@ -604,7 +626,8 @@ func (s *Store) NextLibraryCleanup(ctx context.Context, expected int64) (int64, 
 	return round, items, kept, nil
 }
 
-// KeepLibraryCleanupArtist records an explicit decision for the current batch.
+// KeepLibraryCleanupArtist records an explicit decision for the current batch
+// or the stored previous batch.
 func (s *Store) KeepLibraryCleanupArtist(ctx context.Context, id, expected int64) error {
 	if id <= 0 || expected <= 0 {
 		return domain.ErrInvalid
@@ -614,16 +637,25 @@ func (s *Store) KeepLibraryCleanupArtist(ctx context.Context, id, expected int64
 		return err
 	}
 	defer tx.Rollback()
-	var round int64
-	if err = tx.QueryRowContext(ctx, `SELECT round FROM library_cleanup_state WHERE id=1 AND initialized=1`).Scan(&round); err == sql.ErrNoRows {
+	var round, prevRound int64
+	if err = tx.QueryRowContext(ctx, `SELECT round,prev_round FROM library_cleanup_state WHERE id=1 AND initialized=1`).Scan(&round, &prevRound); err == sql.ErrNoRows {
 		return domain.ErrConflict
 	} else if err != nil {
 		return err
 	}
-	if round != expected {
+	table := ""
+	switch expected {
+	case round:
+		table = "library_cleanup_batch"
+	case prevRound:
+		if prevRound > 0 {
+			table = "library_cleanup_prev"
+		}
+	}
+	if table == "" {
 		return domain.ErrConflict
 	}
-	r, err := tx.ExecContext(ctx, `UPDATE library_cleanup_batch SET kept=1 WHERE artist_id=? AND EXISTS(SELECT 1 FROM artists WHERE id=? AND review_status='approved' AND collection_enabled=1)`, id, id)
+	r, err := tx.ExecContext(ctx, `UPDATE `+table+` SET kept=1 WHERE artist_id=? AND EXISTS(SELECT 1 FROM artists WHERE id=? AND review_status='approved' AND collection_enabled=1)`, id, id)
 	if err != nil {
 		return err
 	}
@@ -634,7 +666,7 @@ func (s *Store) KeepLibraryCleanupArtist(ctx context.Context, id, expected int64
 	if n != 1 {
 		return domain.ErrConflict
 	}
-	if err = startCleanupCooldown(ctx, tx, id, round, true); err != nil {
+	if err = startCleanupCooldown(ctx, tx, id, expected, true); err != nil {
 		return err
 	}
 	return tx.Commit()

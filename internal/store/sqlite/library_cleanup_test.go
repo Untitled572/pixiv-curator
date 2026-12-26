@@ -209,34 +209,32 @@ func TestCleanupBatchPersistsAndUsesAdaptiveCooldown(t *testing.T) {
 	}
 }
 
-func TestLibraryCleanupCapsShortWorkReasonPerBatch(t *testing.T) {
+func TestLibraryCleanupAllowsSixShortWorkPriorityWithPageThreshold(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t)
+	// Artists 1..6: >100 pages and mostly 2-3 pages -> all 6 should fill the batch as priority/mostly_two_three_pages.
+	// Artist 7: only 20 pages (<=100) -> should NOT trigger mostly_two_three_pages.
+	// Artists 8..10: routine 1-page artists.
 	for id := int64(1); id <= 10; id++ {
 		seedEligibleArtist(t, s, id, "approved")
 		works, pages := int64(1), 1
 		if id <= 6 {
+			works, pages = 51, 2
+		} else if id == 7 {
 			works, pages = 10, 2
 		}
 		for i := range works {
-			seedSelectionArtwork(t, s, id*100+i, id, "safe", "non_ai", nil, pages)
+			seedSelectionArtwork(t, s, id*1000+i, id, "safe", "non_ai", nil, pages)
 		}
 	}
 	_, items, _, err := s.LibraryCleanupReview(ctx)
 	if err != nil || len(items) != 6 {
 		t.Fatalf("items=%d err=%v", len(items), err)
 	}
-	short := 0
 	for _, item := range items {
-		if item.Artist.ID <= 6 {
-			if item.AuditReason != cleanupShortWorkReason {
-				t.Fatalf("expected other artists before more short-work cards: %+v", item)
-			}
-			short++
+		if item.Artist.ID > 6 || item.SlotType != "priority" || item.AuditReason != cleanupShortWorkReason {
+			t.Fatalf("expected all 6 slots to be high-page short-work priority artists, got: %+v", item)
 		}
-	}
-	if short != 2 {
-		t.Fatalf("short-work cards=%d, want 2", short)
 	}
 }
 
@@ -245,16 +243,16 @@ func TestLibraryCleanupShortSamplesAndRemoveLastPages(t *testing.T) {
 	s := openTestStore(t)
 	seedEligibleArtist(t, s, 1, "approved")
 	seedEligibleArtist(t, s, 2, "approved")
-	for id := int64(101); id <= 135; id++ {
+	for id := int64(101); id <= 155; id++ {
 		seedSelectionArtwork(t, s, id, 1, "safe", "non_ai", nil, 3)
 	}
-	seedSelectionArtwork(t, s, 140, 1, "safe", "non_ai", nil, 2)
-	seedSelectionArtwork(t, s, 141, 1, "safe", "non_ai", nil, 4)
+	seedSelectionArtwork(t, s, 160, 1, "safe", "non_ai", nil, 2)
+	seedSelectionArtwork(t, s, 161, 1, "safe", "non_ai", nil, 4)
 	seedSelectionArtwork(t, s, 201, 2, "safe", "non_ai", nil, 2)
 	seedSelectionArtwork(t, s, 202, 2, "safe", "non_ai", nil, 1)
 	if _, err := s.db.ExecContext(ctx, `UPDATE artworks SET published_at=id;
 UPDATE artworks SET retained_page_indices='[0,2]' WHERE artist_id=1 AND page_count=3;
-DELETE FROM image_pages WHERE illust_id BETWEEN 101 AND 135 AND page_index=1;
+DELETE FROM image_pages WHERE illust_id BETWEEN 101 AND 155 AND page_index=1;
 INSERT INTO distribution_history(id,collection,illust_id,page_index,selected_at,request_id)
 VALUES ('first','preferred',101,0,1,'trim-test'),('last','preferred',101,2,1,'trim-test')`); err != nil {
 		t.Fatal(err)
@@ -266,11 +264,11 @@ VALUES ('first','preferred',101,0,1,'trim-test'),('last','preferred',101,2,1,'tr
 	samples := items[0].Samples[:3]
 	for _, sample := range samples {
 		id, err := strconv.ParseInt(sample.IllustID, 10, 64)
-		if err != nil || (id != 140 && (id < 107 || id > 135)) {
+		if err != nil || (id != 160 && (id < 127 || id > 155)) {
 			t.Fatalf("sample outside latest 30 pageable short works: %+v err=%v", sample, err)
 		}
 		want := []int{0, 2}
-		if id == 140 {
+		if id == 160 {
 			want = []int{0, 1}
 		}
 		if !reflect.DeepEqual(sample.PageIndices, want) || sample.PageIndex != want[len(want)-1] {
@@ -290,10 +288,10 @@ VALUES ('first','preferred',101,0,1,'trim-test'),('last','preferred',101,2,1,'tr
 	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 2, round); err != nil || removed != 1 {
 		t.Fatalf("ordinary review reason removed=%d err=%v, want 1", removed, err)
 	}
-	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 1, round); err != nil || removed != 37 {
-		t.Fatalf("removed=%d err=%v, want 37", removed, err)
+	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 1, round); err != nil || removed != 57 {
+		t.Fatalf("removed=%d err=%v, want 57", removed, err)
 	}
-	// Work 141 still has 3 retained pages [0,1,2], so repeated calls keep trimming its current last page down to 1 page.
+	// Work 161 still has 3 retained pages [0,1,2], so repeated calls keep trimming its current last page down to 1 page.
 	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 1, round); err != nil || removed != 1 {
 		t.Fatalf("second removal=%d err=%v, want 1", removed, err)
 	}
@@ -303,7 +301,7 @@ VALUES ('first','preferred',101,0,1,'trim-test'),('last','preferred',101,2,1,'tr
 	if removed, err := s.RemoveLibraryArtistLastPages(ctx, 1, round); err != nil || removed != 0 {
 		t.Fatalf("fourth removal=%d err=%v, want 0", removed, err)
 	}
-	seedSelectionArtwork(t, s, 142, 1, "safe", "non_ai", nil, 3)
+	seedSelectionArtwork(t, s, 162, 1, "safe", "non_ai", nil, 3)
 	_, refreshed, _, err = s.LibraryCleanupReview(ctx)
 	if err != nil || len(refreshed) == 0 || !reflect.DeepEqual(refreshed[0].SampleIllustIDs, items[0].SampleIllustIDs) {
 		t.Fatalf("the catalog changed the saved preview order: %+v err=%v", refreshed, err)
@@ -314,7 +312,7 @@ VALUES ('first','preferred',101,0,1,'trim-test'),('last','preferred',101,2,1,'tr
 		}
 	}
 	seedSelectionArtwork(t, s, 101, 1, "safe", "non_ai", nil, 3)
-	for id, want := range map[int64]int{101: 1, 140: 1, 141: 1, 201: 1} {
+	for id, want := range map[int64]int{101: 1, 160: 1, 161: 1, 201: 1} {
 		var count int
 		if err := s.db.QueryRowContext(ctx, `SELECT count(*) FROM image_pages WHERE illust_id=?`, id).Scan(&count); err != nil || count != want {
 			t.Fatalf("work %d pages=%d want=%d err=%v", id, count, want, err)
@@ -511,5 +509,93 @@ func TestLibraryCleanupPageRatioRequiresFiftyImages(t *testing.T) {
 	if err != nil || len(items) != 2 || items[0].Artist.ID != 2 ||
 		items[0].AuditReason != cleanupPageRatioReason || items[1].AuditReason == cleanupPageRatioReason {
 		t.Fatalf("only artist with at least 50 pages should qualify, items=%+v err=%v", items, err)
+	}
+}
+
+func TestLibraryCleanupPreviousBatchRemovedKeptAndUnkeep(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	for id := int64(1); id <= 9; id++ {
+		seedEligibleArtist(t, s, id, "approved")
+		seedSelectionArtwork(t, s, id*100+1, id, "safe", "non_ai", nil, 1)
+	}
+	if hasPrev, err := s.HasPreviousLibraryCleanup(ctx); err != nil || hasPrev {
+		t.Fatalf("initial hasPrev=%v err=%v", hasPrev, err)
+	}
+	round1, batch1, _, err := s.LibraryCleanupReview(ctx)
+	if err != nil || len(batch1) != 6 {
+		t.Fatalf("batch1: len=%d err=%v", len(batch1), err)
+	}
+	keptID := batch1[0].Artist.ID
+	removedID := batch1[1].Artist.ID
+	if err := s.KeepLibraryCleanupArtist(ctx, keptID, round1); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RemoveLibraryArtist(ctx, removedID); err != nil {
+		t.Fatal(err)
+	}
+	// Advance to round 2 -> round 1 becomes the sole stored previous batch.
+	round2, _, _, err := s.NextLibraryCleanup(ctx, round1)
+	if err != nil || round2 != round1+1 {
+		t.Fatalf("next: round2=%d err=%v", round2, err)
+	}
+	if hasPrev, err := s.HasPreviousLibraryCleanup(ctx); err != nil || !hasPrev {
+		t.Fatalf("after next hasPrev=%v err=%v", hasPrev, err)
+	}
+	prevRound, prevItems, _, err := s.LibraryCleanupPrevious(ctx)
+	if err != nil || prevRound != round1 || len(prevItems) != 6 {
+		t.Fatalf("prev: round=%d len=%d err=%v", prevRound, len(prevItems), err)
+	}
+	if prevItems[0].Artist.ID != keptID || !prevItems[0].Kept || prevItems[0].Removed {
+		t.Fatalf("expected slot 0 to be kept artist %d, got %+v", keptID, prevItems[0])
+	}
+	if prevItems[1].Artist.ID != removedID || !prevItems[1].Removed || len(prevItems[1].Samples) != 0 {
+		t.Fatalf("expected slot 1 to be removed empty slot for %d, got %+v", removedID, prevItems[1])
+	}
+	// Unkeep from previous batch clears kept flag and cooldown row.
+	if err := s.UnkeepLibraryCleanupArtist(ctx, keptID, prevRound); err != nil {
+		t.Fatal(err)
+	}
+	_, prevAfterUnkeep, _, err := s.LibraryCleanupPrevious(ctx)
+	if err != nil || prevAfterUnkeep[0].Kept {
+		t.Fatalf("expected kept=false after unkeep, got %+v err=%v", prevAfterUnkeep[0], err)
+	}
+	var skipRows int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM library_cleanup_skip WHERE artist_id=?`, keptID).Scan(&skipRows); err != nil || skipRows != 0 {
+		t.Fatalf("expected cooldown cleared after unkeep, rows=%d err=%v", skipRows, err)
+	}
+}
+
+func TestLibraryCleanupPrefetchConsumedByNext(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	for id := int64(1); id <= 12; id++ {
+		seedEligibleArtist(t, s, id, "approved")
+		seedSelectionArtwork(t, s, id*100+1, id, "safe", "non_ai", nil, 1)
+	}
+	round1, batch1, _, err := s.LibraryCleanupReview(ctx)
+	if err != nil || len(batch1) != 6 {
+		t.Fatalf("batch1: len=%d err=%v", len(batch1), err)
+	}
+	s.TriggerLibraryCleanupPrefetch(round1)
+	s.cleanupPrefetchWG.Wait()
+	s.cleanupPrefetchMu.Lock()
+	ready := s.cleanupPrefetch
+	s.cleanupPrefetchMu.Unlock()
+	if ready == nil || ready.forRound != round1 || len(ready.entries) != 6 {
+		t.Fatalf("expected 6 prefetched entries for round %d, got %+v", round1, ready)
+	}
+	wantIDs := make([]int64, len(ready.entries))
+	for i, e := range ready.entries {
+		wantIDs[i] = e.artistID
+	}
+	round2, batch2, _, err := s.NextLibraryCleanup(ctx, round1)
+	if err != nil || round2 != round1+1 || len(batch2) != 6 {
+		t.Fatalf("batch2: round=%d len=%d err=%v", round2, len(batch2), err)
+	}
+	for i, item := range batch2 {
+		if item.Artist.ID != wantIDs[i] {
+			t.Fatalf("batch2[%d] artist=%d want prefetched %d", i, item.Artist.ID, wantIDs[i])
+		}
 	}
 }

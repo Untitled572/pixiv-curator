@@ -36,6 +36,8 @@ type LibraryCleanupItem struct {
 	SampleIllustIDs []string               `json:"sample_illust_ids"`
 	Samples         []LibraryCleanupSample `json:"samples"`
 	Trimmed         bool                   `json:"trimmed"`
+	Kept            bool                   `json:"kept,omitempty"`
+	Removed         bool                   `json:"removed,omitempty"`
 	SlotType        string                 `json:"slot_type"`
 	AuditReason     string                 `json:"audit_reason"`
 	Summary         LibraryCleanupSummary  `json:"summary"`

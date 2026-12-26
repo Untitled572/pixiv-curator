@@ -20,7 +20,7 @@
   let accountStatusLoading = false;
   let accountChoices = [];
   let historyPage = 1, historyPages = 0, historyController = null;
-  let libraryReviewController = null, libraryReviewRound = 0, libraryRemovalPending = false;
+  let libraryReviewController = null, libraryReviewRound = 0, libraryRemovalPending = false, viewingPreviousReview = false, hasPreviousReview = false;
   const historyFeedback = new Map(), historyFeedbackPending = new Set();
 
   function node(tag, className = "", text) {
@@ -285,50 +285,107 @@
     container.append(image);
   }
   function statusText(status) { return ({ approved: "已收录", pending: "正在加入", blocked: "已屏蔽", rejected: "未收录" })[status] || "已收录"; }
-  async function loadLibraryReview(next = false) {
+  function syncLibraryReviewPrevButton() {
+    const prevBtn = $("#prev-library-review");
+    if (!prevBtn) return;
+    prevBtn.hidden = !hasPreviousReview && !viewingPreviousReview;
+    prevBtn.classList.toggle("is-active", viewingPreviousReview);
+    prevBtn.setAttribute("aria-pressed", viewingPreviousReview ? "true" : "false");
+    const label = viewingPreviousReview ? "返回当前组" : "查看上一组";
+    prevBtn.setAttribute("aria-label", label);
+    prevBtn.title = label;
+  }
+  async function loadLibraryReview(next = false, showPrevious = false) {
     if (libraryRemovalPending || activeTab !== "library" || !$("#library-review").open) return;
+    if (next) showPrevious = false;
     libraryReviewController?.abort(); const controller = new AbortController(); libraryReviewController = controller;
-    const list = $("#library-review-list"), trigger = $("#reload-library-review");
+    const list = $("#library-review-list"), trigger = $("#reload-library-review"), prevBtn = $("#prev-library-review");
     const hasCards = !!list.querySelector(".library-review-card");
     list.setAttribute("aria-busy", "true");
     if (!hasCards) list.replaceChildren(node("p", "empty-cell", "正在读取…"));
     list.inert = true;
     trigger.disabled = true;
+    if (prevBtn) prevBtn.disabled = true;
     trigger.textContent = next ? "换组中…" : "读取中…";
     let timedOut = false;
     const timeout = window.setTimeout(() => { timedOut = true; controller.abort(); }, next ? 40000 : 10000);
     try {
-      const result = next
-        ? await api("/admin/api/library/review/next", { method: "POST", body: JSON.stringify({ round: libraryReviewRound }), signal: controller.signal })
-        : await api("/admin/api/library/review", { signal: controller.signal });
+      const result = showPrevious
+        ? await api("/admin/api/library/review/previous", { signal: controller.signal })
+        : next
+          ? await api("/admin/api/library/review/next", { method: "POST", body: JSON.stringify({ round: libraryReviewRound }), signal: controller.signal })
+          : await api("/admin/api/library/review", { signal: controller.signal });
       if (timedOut) throw new Error("TIMEOUT");
       if (controller.signal.aborted || !$("#library-review").open) return;
-      libraryReviewRound = result.round;
+      viewingPreviousReview = showPrevious;
+      if (!showPrevious) {
+        libraryReviewRound = result.round;
+        hasPreviousReview = !!result.has_previous;
+      }
+      syncLibraryReviewPrevButton();
       const kept = new Set(result.kept_ids || []);
       const items = Array.isArray(result.items) ? result.items : [];
       const fragment = document.createDocumentFragment();
-      items.filter((item) => !kept.has(String(item.artist?.id || ""))).slice(0, 6).forEach((item) => {
+      const visibleItems = showPrevious
+        ? items.slice(0, 6)
+        : items.filter((item) => !kept.has(String(item.artist?.id || ""))).slice(0, 6);
+      visibleItems.forEach((item) => {
         const artist = item.artist || {}, id = String(artist.id || "");
+        if (showPrevious && item.removed) {
+          const card = node("article", "library-review-card is-removed"); card.dataset.artistId = id;
+          const heading = node("div", "library-review-heading");
+          const identity = node("div"), titleRow = node("div", "artist-title-row"), name = node("h3", "artist-name"), profile = node("a", "candidate-title-button", artist.name || "Pixiv UID " + id); profile.href = `https://www.pixiv.net/users/${encodeURIComponent(id)}`; profile.target = "_blank"; profile.rel = "noopener noreferrer"; name.append(profile); titleRow.append(name, node("span", "status-pill is-removed", "已移除"));
+          identity.append(titleRow, node("p", "artist-id", "UID " + id)); heading.append(identity);
+          card.append(heading, node("div", "library-review-removed-slot", "已移除"));
+          fragment.append(card);
+          return;
+        }
         const card = node("article", "library-review-card"); card.dataset.artistId = id;
         const heading = node("div", "library-review-heading");
         const identity = node("div"), titleRow = node("div", "artist-title-row"), name = node("h3", "artist-name"), profile = node("a", "candidate-title-button", artist.name || "Pixiv UID " + id); profile.href = `https://www.pixiv.net/users/${encodeURIComponent(id)}`; profile.target = "_blank"; profile.rel = "noopener noreferrer"; name.append(profile); titleRow.append(name);
+        let isKept = !!(item.kept || kept.has(id));
+        let keptBadge = null;
+        if (showPrevious && isKept) {
+          keptBadge = node("span", "status-pill is-kept", "已保留");
+          titleRow.append(keptBadge);
+        }
         if (item.summary?.pages_trimmed || item.trimmed) {
           const badge = node("span", "status-pill is-trimmed", "已精简");
           badge.title = "已执行过减半收录、去掉末页或去除旧图";
           titleRow.append(badge);
         }
         identity.append(titleRow, node("p", "artist-id", "UID " + id)); heading.append(identity);
-        const keep = button(heading, "保留", "button button-quiet button-small", async () => {
+        const keep = button(heading, showPrevious && isKept ? "取消保留" : "保留", "button button-quiet button-small", async () => {
           keep.disabled = true;
           try {
-            await api(`/admin/api/library/artists/${encodeURIComponent(id)}/keep`, {
-              method: "POST", body: JSON.stringify({ round: result.round })
-            });
-            if (card.parentNode === list) {
-              card.remove();
-              if (!list.querySelector(".library-review-card")) list.replaceChildren(node("p", "empty-cell", "本组已整理完，可以换一组。"));
+            if (showPrevious && isKept) {
+              await api(`/admin/api/library/artists/${encodeURIComponent(id)}/unkeep`, {
+                method: "POST", body: JSON.stringify({ round: result.round })
+              });
+              isKept = false;
+              keptBadge?.remove();
+              keptBadge = null;
+              keep.textContent = "保留";
+              keep.disabled = false;
+              showMessage("已取消保留，该画师将重新参与整理。");
+            } else {
+              await api(`/admin/api/library/artists/${encodeURIComponent(id)}/keep`, {
+                method: "POST", body: JSON.stringify({ round: result.round })
+              });
+              if (showPrevious) {
+                isKept = true;
+                if (!keptBadge) {
+                  keptBadge = node("span", "status-pill is-kept", "已保留");
+                  name.insertAdjacentElement("afterend", keptBadge);
+                }
+                keep.textContent = "取消保留";
+                keep.disabled = false;
+              } else if (card.parentNode === list) {
+                card.remove();
+                if (!list.querySelector(".library-review-card")) list.replaceChildren(node("p", "empty-cell", "本组已整理完，可以换一组。"));
+              }
             }
-          } catch (error) { keep.disabled = false; report(error, "保留画师"); }
+          } catch (error) { keep.disabled = false; report(error, isKept ? "取消保留" : "保留画师"); }
         });
         card.append(heading);
         const reasons = { dislikes: "点踩较多", large_catalog: "图库较大", mostly_two_three_pages: "近期 2–3 页作品居多", excess_page_ratio: "比例异常", low_availability: "供图可用率偏低", recent_ai: "近期出现 AI", recent_manga: "近期漫画较多", no_preview: "长期无图", new_ai: "冷却期间出现 AI", new_dislikes: "冷却期间新增踩", new_artist: "新加入画师", routine: "常规巡检" };
@@ -499,16 +556,20 @@
           trigger.disabled = true;
           list.inert = true;
           list.setAttribute("aria-busy", "true");
-          let reconcile = false;
+          let reconcile = false, refreshPrevious = false;
           try {
             await api(`/admin/api/library/artists/${encodeURIComponent(id)}/remove`, {
               method: "POST",
               body: JSON.stringify({ not_interested: reject.checked, round: result.round }),
               signal: controller.signal
             });
-            card.remove();
+            if (showPrevious) {
+              refreshPrevious = true;
+            } else {
+              card.remove();
+              if (!list.querySelector(".library-review-card")) list.replaceChildren(node("p", "empty-cell", "本组已整理完。"));
+            }
             showMessage("已暂停并清理该画师作品，Pixiv 关注关系保留。");
-            if (!list.querySelector(".library-review-card")) list.replaceChildren(node("p", "empty-cell", "本组已整理完。"));
             if (activeTab === "library" && $("#library-list-panel").open) loadLibrary(false, true);
           } catch (error) {
             reconcile = controller.signal.aborted || error.message === "REMOVE_TIMEOUT" || error.message === "CONFLICT";
@@ -522,7 +583,9 @@
             trigger.disabled = false;
             list.inert = false;
             list.setAttribute("aria-busy", "false");
-            if (reconcile) {
+            if (refreshPrevious) {
+              await loadLibraryReview(false, true);
+            } else if (reconcile) {
               libraryReviewRound = 0;
               await loadLibraryReview();
             }
@@ -530,7 +593,7 @@
         });
         card.append(actions); fragment.append(card);
       });
-      if (!fragment.children.length) fragment.append(node("p", "empty-cell", items.length ? "本组已整理完，可以换一组。" : "这轮没有可整理的画师，可以换一组。"));
+      if (!fragment.children.length) fragment.append(node("p", "empty-cell", showPrevious ? "暂无上一组记录。" : (items.length ? "本组已整理完，可以换一组。" : "这轮没有可整理的画师，可以换一组。")));
       list.replaceChildren(fragment);
     } catch (error) {
       if (libraryReviewController !== controller) return;
@@ -553,6 +616,7 @@
         list.inert = false;
         trigger.disabled = false;
         trigger.textContent = "换一组";
+        if (prevBtn) prevBtn.disabled = false;
       }
     }
   }
@@ -569,7 +633,11 @@
   rememberLibraryPanel($("#library-review"));
   rememberLibraryPanel($("#library-list-panel"));
   $("#library-review").addEventListener("toggle", () => { if ($("#library-review").open) loadLibraryReview(); else libraryReviewController?.abort(); });
-  $("#reload-library-review").addEventListener("click", () => loadLibraryReview(libraryReviewRound > 0));
+  $("#prev-library-review")?.addEventListener("click", () => {
+    if (viewingPreviousReview) loadLibraryReview(false, false);
+    else loadLibraryReview(false, true);
+  });
+  $("#reload-library-review").addEventListener("click", () => loadLibraryReview(libraryReviewRound > 0, false));
   $("#library-list-panel").addEventListener("toggle", () => {
     if (activeTab === "library" && $("#library-list-panel").open) {
       loadLibrary();

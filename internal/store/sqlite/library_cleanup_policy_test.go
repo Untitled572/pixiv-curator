@@ -97,7 +97,7 @@ func TestCleanupPendingExceptionWaitsForPrioritySlot(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t)
 	now := time.Now().UnixMilli()
-	for id := int64(1); id <= 5; id++ {
+	for id := int64(1); id <= 7; id++ {
 		seedArtist(t, s, id)
 		if _, err := s.db.Exec(`UPDATE artists SET review_status='approved',collection_enabled=1 WHERE id=?`, id); err != nil {
 			t.Fatal(err)
@@ -115,8 +115,8 @@ func TestCleanupPendingExceptionWaitsForPrioritySlot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(items) != 4 {
-		t.Fatalf("expected four priority slots: %+v", items)
+	if len(items) != 6 {
+		t.Fatalf("expected six priority slots: %+v", items)
 	}
 	for _, item := range items {
 		if item.SlotType != "priority" {

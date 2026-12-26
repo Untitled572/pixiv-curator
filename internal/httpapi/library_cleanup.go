@@ -36,6 +36,23 @@ func RegisterLibraryCleanup(mux *http.ServeMux, store libraryCleanupStore, auth 
 			writeJSON(w, http.StatusOK, summary)
 		})))
 	}
+	hasPrevious := func(ctx context.Context) bool {
+		if checker, ok := store.(interface {
+			HasPreviousLibraryCleanup(context.Context) (bool, error)
+		}); ok {
+			if has, err := checker.HasPreviousLibraryCleanup(ctx); err == nil {
+				return has
+			}
+		}
+		return false
+	}
+	triggerPrefetch := func(round int64) {
+		if prefetcher, ok := store.(interface {
+			TriggerLibraryCleanupPrefetch(int64)
+		}); ok {
+			prefetcher.TriggerLibraryCleanupPrefetch(round)
+		}
+	}
 	mux.Handle("GET /admin/api/library/review", auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q, err := url.ParseQuery(r.URL.RawQuery)
 		if err != nil || len(q) != 0 {
@@ -47,8 +64,27 @@ func RegisterLibraryCleanup(mux *http.ServeMux, store libraryCleanupStore, auth 
 			apiError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"round": round, "items": items, "kept_ids": kept})
+		hasPrev := hasPrevious(r.Context())
+		triggerPrefetch(round)
+		writeJSON(w, http.StatusOK, map[string]any{"round": round, "items": items, "kept_ids": kept, "has_previous": hasPrev})
 	})))
+	if previous, ok := store.(interface {
+		LibraryCleanupPrevious(context.Context) (int64, []domain.LibraryCleanupItem, []string, error)
+	}); ok {
+		mux.Handle("GET /admin/api/library/review/previous", auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q, err := url.ParseQuery(r.URL.RawQuery)
+			if err != nil || len(q) != 0 {
+				apiError(w, domain.ErrInvalid)
+				return
+			}
+			round, items, kept, err := previous.LibraryCleanupPrevious(r.Context())
+			if err != nil {
+				apiError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"round": round, "items": items, "kept_ids": kept})
+		})))
+	}
 	mux.Handle("POST /admin/api/library/review/next", auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q, err := url.ParseQuery(r.URL.RawQuery)
 		if err != nil || len(q) != 0 {
@@ -72,7 +108,9 @@ func RegisterLibraryCleanup(mux *http.ServeMux, store libraryCleanupStore, auth 
 			apiError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"round": round, "items": items, "kept_ids": kept})
+		hasPrev := hasPrevious(r.Context())
+		triggerPrefetch(round)
+		writeJSON(w, http.StatusOK, map[string]any{"round": round, "items": items, "kept_ids": kept, "has_previous": hasPrev})
 	})))
 	mux.Handle("POST /admin/api/library/artists/{id}/keep", auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q, err := url.ParseQuery(r.URL.RawQuery)
@@ -97,6 +135,33 @@ func RegisterLibraryCleanup(mux *http.ServeMux, store libraryCleanupStore, auth 
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"id": strconv.FormatInt(id, 10), "kept": true})
 	})))
+	if unkeeping, ok := store.(interface {
+		UnkeepLibraryCleanupArtist(context.Context, int64, int64) error
+	}); ok {
+		mux.Handle("POST /admin/api/library/artists/{id}/unkeep", auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q, err := url.ParseQuery(r.URL.RawQuery)
+			if err != nil || len(q) != 0 {
+				apiError(w, domain.ErrInvalid)
+				return
+			}
+			id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+			if err != nil || id <= 0 {
+				apiError(w, domain.ErrInvalid)
+				return
+			}
+			var in struct {
+				Round int64 `json:"round"`
+			}
+			if !decodeBody(w, r, &in) {
+				return
+			}
+			if err = unkeeping.UnkeepLibraryCleanupArtist(r.Context(), id, in.Round); err != nil {
+				apiError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"id": strconv.FormatInt(id, 10), "kept": false})
+		})))
+	}
 	if trimming, ok := store.(interface {
 		TrimLibraryArtistPages(context.Context, int64, int64) (int64, int64, error)
 	}); ok {
