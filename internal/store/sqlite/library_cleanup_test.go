@@ -628,7 +628,7 @@ func TestLibraryCleanupSkipsArtistsWithActiveRestoreJobsAndAllowsPrevTrim(t *tes
 	}
 	// Trim artist 2 from the previous batch (round1) should succeed instead of returning ErrConflict.
 	before, after, err := s.TrimLibraryArtistPages(ctx, 2, round1)
-	if err != nil || before != 4 || after != 2 {
+	if err != nil || before != 4 || after != 3 {
 		t.Fatalf("TrimLibraryArtistPages on previous batch: before=%d after=%d err=%v", before, after, err)
 	}
 }

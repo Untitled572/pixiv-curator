@@ -70,7 +70,7 @@ FROM artworks w JOIN image_pages p ON p.illust_id=w.id WHERE w.artist_id=? AND w
 	if err != nil {
 		return 0, 0, err
 	}
-	target := max(total/2, first)
+	target := max((total*3)/4, first)
 	if total <= target || total < 2 {
 		return total, total, nil
 	}

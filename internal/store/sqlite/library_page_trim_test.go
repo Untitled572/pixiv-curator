@@ -44,12 +44,20 @@ SELECT printf('trim/%d/%d',illust_id,page_index),'preferred',illust_id,page_inde
 		t.Fatalf("stale round: %v", err)
 	}
 	before, after, err := s.TrimLibraryArtistPages(ctx, 1, round)
-	if before != 30 || after != 15 || err != nil {
+	if before != 30 || after != 22 || err != nil {
 		t.Fatalf("before=%d after=%d err=%v", before, after, err)
 	}
 	before, after, err = s.TrimLibraryArtistPages(ctx, 1, round)
-	if before != 15 || after != 10 || err != nil {
+	if before != 22 || after != 16 || err != nil {
 		t.Fatalf("second trim: before=%d after=%d err=%v", before, after, err)
+	}
+	before, after, err = s.TrimLibraryArtistPages(ctx, 1, round)
+	if before != 16 || after != 12 || err != nil {
+		t.Fatalf("third trim: before=%d after=%d err=%v", before, after, err)
+	}
+	before, after, err = s.TrimLibraryArtistPages(ctx, 1, round)
+	if before != 12 || after != 10 || err != nil {
+		t.Fatalf("fourth trim: before=%d after=%d err=%v", before, after, err)
 	}
 	before, after, err = s.TrimLibraryArtistPages(ctx, 1, round)
 	if before != 10 || after != 10 || err != nil {
@@ -158,8 +166,8 @@ func TestRemoveLibraryArtistOldArtworksAndTrimmedOrdering(t *testing.T) {
 		t.Fatalf("round=%d items=%d err=%v", round, len(items), err)
 	}
 
-	// 1. Artist 2: trim pages.
-	if before, after, err := s.TrimLibraryArtistPages(ctx, 2, round); err != nil || before != 12 || after != 6 {
+	// 1. Artist 2: trim pages (12 -> 9).
+	if before, after, err := s.TrimLibraryArtistPages(ctx, 2, round); err != nil || before != 12 || after != 9 {
 		t.Fatalf("artist 2 trim: before=%d after=%d err=%v", before, after, err)
 	}
 	if _, err := s.db.ExecContext(ctx, `UPDATE artists SET trimmed_at=1000 WHERE id=2`); err != nil {
@@ -260,9 +268,12 @@ INSERT INTO artwork_preferences VALUES (101,'dislike',10);`); err != nil {
 		t.Fatalf("old-artwork dislikes: oldFeedback=%d oldPref=%d keptFeedback=%d", oldFeedback, oldPref, keptFeedback)
 	}
 
-	// Trim artist 2 down to first pages (4 -> 2) and verify dislikes on removed secondary pages are cleared while first-page like stays.
-	if before, after, err := s.TrimLibraryArtistPages(ctx, 2, round); err != nil || before != 4 || after != 2 {
-		t.Fatalf("TrimLibraryArtistPages: before=%d after=%d err=%v", before, after, err)
+	// Trim artist 2 down to first pages (4 -> 3 -> 2) and verify dislikes on removed secondary pages are cleared while first-page like stays.
+	if before, after, err := s.TrimLibraryArtistPages(ctx, 2, round); err != nil || before != 4 || after != 3 {
+		t.Fatalf("first TrimLibraryArtistPages: before=%d after=%d err=%v", before, after, err)
+	}
+	if before, after, err := s.TrimLibraryArtistPages(ctx, 2, round); err != nil || before != 3 || after != 2 {
+		t.Fatalf("second TrimLibraryArtistPages: before=%d after=%d err=%v", before, after, err)
 	}
 	var remainingDislikes, remainingLikes int
 	if err := s.db.QueryRowContext(ctx, `SELECT
