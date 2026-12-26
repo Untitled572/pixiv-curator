@@ -198,12 +198,14 @@ func TestCleanupBatchPersistsAndUsesAdaptiveCooldown(t *testing.T) {
 	if _, _, _, err = s.NextLibraryCleanup(ctx, round); !errors.Is(err, domain.ErrConflict) {
 		t.Fatalf("stale next: %v", err)
 	}
-	var until, minAt, maxAt int64
-	if err = s.db.QueryRow(`SELECT until_round,min_at,max_at FROM library_cleanup_skip WHERE artist_id=?`, id).Scan(&until, &minAt, &maxAt); err != nil {
+	var until, started, minAt, maxAt int64
+	if err = s.db.QueryRow(`SELECT until_round,started_at,min_at,max_at FROM library_cleanup_skip WHERE artist_id=?`, id).Scan(&until, &started, &minAt, &maxAt); err != nil {
 		t.Fatal(err)
 	}
-	if until != round+15 || maxAt-minAt != int64((31*24*time.Hour)/time.Millisecond) {
-		t.Fatalf("cooldown: %d %d %d", until, minAt, maxAt)
+	dayMs := int64((24 * time.Hour) / time.Millisecond)
+	span := minAt - started
+	if until != 0 || minAt != maxAt || span < 17*dayMs || span > 25*dayMs {
+		t.Fatalf("cooldown: until=%d started=%d min=%d max=%d spanDays=%.2f", until, started, minAt, maxAt, float64(span)/float64(dayMs))
 	}
 }
 

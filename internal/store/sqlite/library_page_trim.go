@@ -379,15 +379,15 @@ func refreshCleanupBatchReason(ctx context.Context, tx *sql.Tx, artistID int64) 
 	stillValid := true
 	switch reason {
 	case "dislikes":
-		var likes, dislikes int64
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(f.value='like'),0), COALESCE(SUM(f.value='dislike'),0)
+		var dislikes int64
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*)
  FROM image_feedback f
  JOIN artworks w ON w.id=f.illust_id
- WHERE w.artist_id=? AND w.visible=1 AND w.kind<>'manga'
-   AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=f.illust_id AND p.page_index=f.page_index AND p.media_state='indexed')`, artistID).Scan(&likes, &dislikes); err != nil {
+ WHERE w.artist_id=? AND w.visible=1 AND w.kind<>'manga' AND f.value='dislike'
+   AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=f.illust_id AND p.page_index=f.page_index AND p.media_state='indexed')`, artistID).Scan(&dislikes); err != nil {
 			return err
 		}
-		stillValid = dislikes-likes > 0
+		stillValid = dislikes > 0
 	case "new_dislikes":
 		var recent int64
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*)

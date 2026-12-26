@@ -6,59 +6,40 @@ import (
 	"time"
 )
 
-func TestCleanupPendingAIWaitsForEvidenceAndSurvivesUntilAdmission(t *testing.T) {
+func TestCleanupNewAIDoesNotThawCooldown(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t)
 	seedArtist(t, s, 1)
 	now := time.Now().UnixMilli()
-	enabled := now - int64(time.Hour/time.Millisecond)
-	if _, err := s.db.Exec(`UPDATE artists SET review_status='approved',collection_enabled=1,cleanup_enabled_at=? WHERE id=1`, enabled); err != nil {
+	day := int64((24 * time.Hour) / time.Millisecond)
+	if _, err := s.db.Exec(`UPDATE artists SET review_status='approved',collection_enabled=1 WHERE id=1`); err != nil {
 		t.Fatal(err)
 	}
-	add := func(id int64, ai string, created int64) {
-		t.Helper()
-		_, err := s.db.Exec(`INSERT INTO artworks(id,artist_id,kind,page_count,rating,ai_status,metadata_state,visible,created_at,updated_at,published_at) VALUES(?,1,'illust',1,'safe',?,'complete',1,?,?,1)`, id, ai, created, created)
-		if err != nil {
+	if _, err := s.db.Exec(`INSERT INTO library_cleanup_skip(artist_id,until_round,started_at,min_at,max_at,last_batch_round) VALUES(1,0,?,?,?,1)`, now-day, now+20*day, now+20*day); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []int64{101, 102, 103} {
+		ai := "non_ai"
+		if id == 101 {
+			ai = "ai"
+		}
+		if _, err := s.db.Exec(`INSERT INTO artworks(id,artist_id,kind,page_count,rating,ai_status,metadata_state,visible,created_at,updated_at,published_at) VALUES(?,1,'illust',1,'safe',?,'complete',1,?,?,1)`, id, ai, now-1000, now-1000); err != nil {
 			t.Fatal(err)
 		}
-		_, err = s.db.Exec(`INSERT INTO image_pages(illust_id,page_index,original_url,width,height,media_state,created_at,updated_at) VALUES(?,0,'https://i.pximg.net/a',100,100,'indexed',?,?)`, id, created, created)
-		if err != nil {
+		if _, err := s.db.Exec(`INSERT INTO image_pages(illust_id,page_index,original_url,width,height,media_state,created_at,updated_at) VALUES(?,0,'https://i.pximg.net/a',100,100,'indexed',?,?)`, id, now-1000, now-1000); err != nil {
 			t.Fatal(err)
 		}
 	}
-	add(101, "ai", enabled+1)
-	round, items, _, err := s.LibraryCleanupReview(ctx)
+	_, items, _, err := s.LibraryCleanupReview(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(items) != 0 {
-		t.Fatalf("one preview admitted: %+v", items)
+		t.Fatalf("new AI should not thaw cooldown: %+v", items)
 	}
 	var pending string
-	if err = s.db.QueryRow(`SELECT pending_reason FROM library_cleanup_skip WHERE artist_id=1`).Scan(&pending); err != nil || pending != "new_ai" {
-		t.Fatalf("pending=%q err=%v", pending, err)
-	}
-	add(102, "non_ai", enabled+2)
-	add(103, "non_ai", enabled+3)
-	round, items, _, err = s.NextLibraryCleanup(ctx, round)
-	if err != nil || len(items) != 1 {
-		t.Fatalf("admission: %+v %v", items, err)
-	}
-	if items[0].SlotType != "priority" || items[0].AuditReason != "new_ai" || len(items[0].Samples) == 0 || items[0].Samples[0].IllustID != "101" || items[0].Samples[0].Reason != "ai" {
-		t.Fatalf("AI exception lost: %+v", items[0])
-	}
-	if err = s.db.QueryRow("SELECT pending_reason FROM library_cleanup_skip WHERE artist_id=1").Scan(&pending); err != nil || pending != "new_ai" {
-		t.Fatalf("admission consumed the mark before a new cooldown was set: pending=%q err=%v", pending, err)
-	}
-	if err = s.KeepLibraryCleanupArtist(ctx, 1, round); err != nil {
-		t.Fatal(err)
-	}
-	_, items, _, err = s.NextLibraryCleanup(ctx, round)
-	if err != nil || len(items) != 0 {
-		t.Fatalf("old AI retriggered: %+v %v", items, err)
-	}
 	if err = s.db.QueryRow(`SELECT pending_reason FROM library_cleanup_skip WHERE artist_id=1`).Scan(&pending); err != nil || pending != "" {
-		t.Fatalf("pending after keep=%q err=%v", pending, err)
+		t.Fatalf("pending=%q err=%v, want empty", pending, err)
 	}
 }
 

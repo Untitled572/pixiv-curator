@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/Untitled572/pixiv-curator/internal/domain"
 )
@@ -337,17 +338,18 @@ func TestTrimmedArtistsUseKeepCooldownOnNextBatch(t *testing.T) {
 	prunedLast := readCooldown(4)
 	skipped := readCooldown(5)
 
-	if trimmed != kept {
-		t.Fatalf("trimmed cooldown %+v != kept cooldown %+v", trimmed, kept)
+	dayMs := int64((24 * time.Hour) / time.Millisecond)
+	inKeepBand := func(c cooldown) bool {
+		return c.untilRound == 0 && c.minSpan == c.maxSpan && c.minSpan >= 17*dayMs && c.minSpan <= 25*dayMs
 	}
-	if prunedOld != kept {
-		t.Fatalf("pruned-old cooldown %+v != kept cooldown %+v", prunedOld, kept)
+	inSkipBand := func(c cooldown) bool {
+		return c.untilRound == 0 && c.minSpan == c.maxSpan && c.minSpan >= 5*dayMs && c.minSpan <= 9*dayMs
 	}
-	if prunedLast != kept {
-		t.Fatalf("pruned-last cooldown %+v != kept cooldown %+v", prunedLast, kept)
+	if !inKeepBand(kept) || !inKeepBand(trimmed) || !inKeepBand(prunedOld) || !inKeepBand(prunedLast) {
+		t.Fatalf("expected kept/trimmed cooldowns in keep band [17d,25d]: kept=%+v trimmed=%+v prunedOld=%+v prunedLast=%+v", kept, trimmed, prunedOld, prunedLast)
 	}
-	if skipped.untilRound >= kept.untilRound || skipped.minSpan >= kept.minSpan || skipped.maxSpan >= kept.maxSpan {
-		t.Fatalf("skipped cooldown %+v should be shorter than kept %+v", skipped, kept)
+	if !inSkipBand(skipped) {
+		t.Fatalf("expected skipped cooldown in skip band [5d,9d]: %+v", skipped)
 	}
 }
 
@@ -357,15 +359,17 @@ func TestRemoveLibraryArtistDislikedPagesAndReasonRefresh(t *testing.T) {
 	seedEligibleArtist(t, s, 1, "approved")
 	seedEligibleArtist(t, s, 2, "approved")
 
-	// Artist 1: work 101 (1 page, disliked -> hidden), work 102 (3 pages, page 1 disliked -> keeps [0,2]), work 103 (1 page, untouched).
+	// Artist 1: work 101 (1 page, disliked -> hidden), work 102 (3 pages, page 1 disliked -> keeps [0,2]), work 103 (1 page, liked so likes > dislikes still triggers dislikes review).
 	seedSelectionArtwork(t, s, 101, 1, "safe", "non_ai", nil, 1)
 	seedSelectionArtwork(t, s, 102, 1, "safe", "non_ai", nil, 3)
 	seedSelectionArtwork(t, s, 103, 1, "safe", "non_ai", nil, 1)
+	seedSelectionArtwork(t, s, 104, 1, "safe", "non_ai", nil, 1)
+	seedSelectionArtwork(t, s, 105, 1, "safe", "non_ai", nil, 1)
 	// Artist 2: work 201 (2 pages, last page disliked -> RemoveLibraryArtistLastPages should clear dislike & downgrade audit_reason).
 	seedSelectionArtwork(t, s, 201, 2, "safe", "non_ai", nil, 2)
 
 	if _, err := s.db.ExecContext(ctx, `
-INSERT INTO image_feedback VALUES (101,0,'dislike',10),(102,1,'dislike',10),(201,1,'dislike',10);
+INSERT INTO image_feedback VALUES (101,0,'dislike',10),(102,1,'dislike',10),(103,0,'like',10),(104,0,'like',10),(105,0,'like',10),(201,1,'dislike',10);
 INSERT INTO artwork_preferences VALUES (101,'dislike',10);`); err != nil {
 		t.Fatal(err)
 	}

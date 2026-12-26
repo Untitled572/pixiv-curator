@@ -37,18 +37,20 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 	if err != nil {
 		return err
 	}
-	// Clear latched wakeups whose triggering works/dislikes have since been removed.
+	// Clear latched wakeups that are no longer valid (including legacy new_ai marks).
 	_, err = tx.ExecContext(ctx, `UPDATE library_cleanup_skip SET pending_reason='', pending_ai_id=NULL
- WHERE started_at IS NOT NULL AND (
-   (pending_reason='new_dislikes' AND (SELECT COUNT(*) FROM image_feedback f JOIN artworks w ON w.id=f.illust_id WHERE w.artist_id=library_cleanup_skip.artist_id AND w.visible=1 AND w.kind<>'manga' AND f.value='dislike' AND f.updated_at>library_cleanup_skip.started_at AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=f.illust_id AND p.page_index=f.page_index AND p.media_state='indexed'))<2)
-   OR
-   (pending_reason='new_ai' AND NOT EXISTS(SELECT 1 FROM artworks w WHERE w.artist_id=library_cleanup_skip.artist_id AND w.visible=1 AND w.ai_status='ai' AND w.created_at>library_cleanup_skip.started_at))
+ WHERE pending_reason='new_ai' OR (
+   started_at IS NOT NULL AND pending_reason='new_dislikes'
+   AND (SELECT COUNT(*) FROM image_feedback f JOIN artworks w ON w.id=f.illust_id WHERE w.artist_id=library_cleanup_skip.artist_id AND w.visible=1 AND w.kind<>'manga' AND f.value='dislike' AND f.updated_at>library_cleanup_skip.started_at AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=f.illust_id AND p.page_index=f.page_index AND p.media_state='indexed'))<2
  )`)
 	if err != nil {
 		return err
 	}
-	// Latch new evidence until the artist actually enters a batch.
-	_, err = tx.ExecContext(ctx, `UPDATE library_cleanup_skip SET pending_reason=CASE WHEN (SELECT COUNT(*) FROM image_feedback f JOIN artworks w ON w.id=f.illust_id WHERE w.artist_id=library_cleanup_skip.artist_id AND w.visible=1 AND w.kind<>'manga' AND f.value='dislike' AND f.updated_at>library_cleanup_skip.started_at AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=f.illust_id AND p.page_index=f.page_index AND p.media_state='indexed'))>=2 THEN 'new_dislikes' ELSE 'new_ai' END, pending_ai_id=(SELECT w.id FROM artworks w WHERE w.artist_id=library_cleanup_skip.artist_id AND w.visible=1 AND w.ai_status='ai' AND w.created_at>library_cleanup_skip.started_at ORDER BY w.created_at DESC,w.id DESC LIMIT 1) WHERE started_at IS NOT NULL AND pending_reason='' AND (EXISTS(SELECT 1 FROM artworks w WHERE w.artist_id=library_cleanup_skip.artist_id AND w.visible=1 AND w.ai_status='ai' AND w.created_at>library_cleanup_skip.started_at) OR (SELECT COUNT(*) FROM image_feedback f JOIN artworks w ON w.id=f.illust_id WHERE w.artist_id=library_cleanup_skip.artist_id AND w.visible=1 AND w.kind<>'manga' AND f.value='dislike' AND f.updated_at>library_cleanup_skip.started_at AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=f.illust_id AND p.page_index=f.page_index AND p.media_state='indexed'))>=2)`)
+	// Latch new dislike evidence until the artist actually enters a batch.
+	// New AI works do not interrupt cooldown.
+	_, err = tx.ExecContext(ctx, `UPDATE library_cleanup_skip SET pending_reason='new_dislikes', pending_ai_id=NULL
+ WHERE started_at IS NOT NULL AND pending_reason=''
+   AND (SELECT COUNT(*) FROM image_feedback f JOIN artworks w ON w.id=f.illust_id WHERE w.artist_id=library_cleanup_skip.artist_id AND w.visible=1 AND w.kind<>'manga' AND f.value='dislike' AND f.updated_at>library_cleanup_skip.started_at AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=f.illust_id AND p.page_index=f.page_index AND p.media_state='indexed'))>=2`)
 	if err != nil {
 		return err
 	}
@@ -66,7 +68,7 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 	if err != nil {
 		return err
 	}
-	queryArgs := append([]any{now, round, now, round}, args...)
+	queryArgs := append([]any{now, round}, args...)
 	cutoff := now - 30*day
 	queryArgs = append(queryArgs, cutoff, cutoff)
 	rows, err := tx.QueryContext(ctx, `WITH candidates AS MATERIALIZED (
@@ -76,7 +78,7 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
       WHERE ar.review_status='approved' AND ar.collection_enabled=1 AND (
         s.pending_reason<>'' OR
         (ar.cleanup_enabled_at IS NOT NULL AND COALESCE(s.last_batch_round,0)=0 AND COALESCE(s.until_round,0)=0) OR
-        (s.started_at IS NOT NULL AND (s.max_at<=? OR (s.until_round<=? AND s.min_at<=?))) OR
+        (s.started_at IS NOT NULL AND s.min_at<=?) OR
         (s.started_at IS NULL AND COALESCE(s.until_round,0)<?)
       )
     ), work_stats AS (
@@ -137,11 +139,10 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 			continue
 		}
 		c := cleanupCandidate{id: b.id, last: b.last, weight: 1, aiID: b.ai, pending: b.pending != ""}
-		net := dislikes - likes
-		if net > 0 {
+		if dislikes > 0 {
 			c.priority = true
 			c.reason = "dislikes"
-			c.weight += math.Min(8, float64(net)*3)
+			c.weight += math.Min(8, float64(dislikes)*3)
 		}
 		if b.mostlyShort {
 			c.priority = true
@@ -195,7 +196,7 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 		if b.pending != "" {
 			c.priority = true
 			c.reason = b.pending
-			if b.pending == "new_dislikes" && net <= 0 {
+			if b.pending == "new_dislikes" && dislikes <= 0 {
 				c.weight += 3
 			}
 		}
@@ -280,21 +281,24 @@ func fillCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
 	}
 	return nil
 }
+func cleanupCooldownDays(activeArtists int64, kept bool) int64 {
+	if kept {
+		return max(int64(21), min(int64(90), activeArtists/18))
+	}
+	return max(int64(7), min(int64(30), activeArtists/45))
+}
+
 func startCleanupCooldown(ctx context.Context, tx *sql.Tx, id, round int64, kept bool) error {
 	var count int64
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM artists WHERE review_status='approved' AND collection_enabled=1`).Scan(&count); err != nil {
 		return err
 	}
-	r := max(int64(1), count/6)
-	rounds := max(int64(5), min(int64(15), r/6))
-	minDays, maxDays := int64(3), int64(14)
-	if kept {
-		rounds = max(int64(15), min(int64(50), r/2))
-		minDays, maxDays = 14, 45
-	}
+	baseDays := cleanupCooldownDays(count, kept)
 	now := time.Now().UnixMilli()
-	day := int64((24 * time.Hour) / time.Millisecond)
-	_, err := tx.ExecContext(ctx, `INSERT INTO library_cleanup_skip(artist_id,until_round,started_at,min_at,max_at,last_batch_round,pending_reason,pending_ai_id) VALUES(?,?,?,?,?,?, '',NULL) ON CONFLICT(artist_id) DO UPDATE SET until_round=excluded.until_round,started_at=excluded.started_at,min_at=excluded.min_at,max_at=excluded.max_at,pending_reason='',pending_ai_id=NULL`, id, round+rounds, now, now+minDays*day, now+maxDays*day, round)
+	day := float64((24 * time.Hour) / time.Millisecond)
+	jitter := 0.85 + rand.Float64()*0.30
+	untilAt := now + int64(math.Round(float64(baseDays)*day*jitter))
+	_, err := tx.ExecContext(ctx, `INSERT INTO library_cleanup_skip(artist_id,until_round,started_at,min_at,max_at,last_batch_round,pending_reason,pending_ai_id) VALUES(?,0,?,?,?,?, '',NULL) ON CONFLICT(artist_id) DO UPDATE SET until_round=0,started_at=excluded.started_at,min_at=excluded.min_at,max_at=excluded.max_at,pending_reason='',pending_ai_id=NULL`, id, now, untilAt, untilAt, round)
 	return err
 }
 func coolCleanupBatch(ctx context.Context, tx *sql.Tx, round int64) error {
