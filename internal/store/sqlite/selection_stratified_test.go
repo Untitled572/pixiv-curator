@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"math"
 	"testing"
 	"time"
@@ -108,5 +109,121 @@ func TestConcurrentStratifiedAvoidsSameWork(t *testing.T) {
 	}
 	if a.p.IllustID == b.p.IllustID {
 		t.Fatalf("same artwork selected concurrently: %d", a.p.IllustID)
+	}
+}
+
+func TestArtistFeedbackMultiplierThresholds(t *testing.T) {
+	if got := artistFeedbackMultiplier(0, 0); got != 1 {
+		t.Fatalf("neutral=%v want 1", got)
+	}
+	if got := artistFeedbackMultiplier(0, 1); got != .95 {
+		t.Fatalf("1 dislike=%v want 0.95", got)
+	}
+	if got := artistFeedbackMultiplier(0, 2); got != .88 {
+		t.Fatalf("2 dislikes=%v want 0.88", got)
+	}
+	d3 := artistFeedbackMultiplier(0, 3)
+	d5 := artistFeedbackMultiplier(0, 5)
+	d20 := artistFeedbackMultiplier(0, 20)
+	if !(d3 < .80 && d3 > .70 && d5 < d3 && d20 == .35) {
+		t.Fatalf("unexpected decay: d3=%.3f d5=%.3f d20=%.3f", d3, d5, d20)
+	}
+	if l3 := artistFeedbackMultiplier(3, 0); l3 <= 1.0 || l3 > 1.28 {
+		t.Fatalf("3 likes=%.3f out of (1, 1.28]", l3)
+	}
+}
+
+func TestEraFeedbackMultiplierWindowAndBounds(t *testing.T) {
+	const day = int64(24 * time.Hour / time.Millisecond)
+	base := int64(1700000000000)
+	eras := []eraFeedback{{publishedAt: base, delta: -1}}
+
+	if got := eraFeedbackMultiplier(0, eras); got != 1 {
+		t.Fatalf("unknown publishedAt=%v want 1", got)
+	}
+	sameDay := eraFeedbackMultiplier(base, eras)
+	halfLife := eraFeedbackMultiplier(base+90*day, eras)
+	beyondYear := eraFeedbackMultiplier(base+400*day, eras)
+	if !(sameDay >= .72 && sameDay < .90) {
+		t.Fatalf("sameDay=%.3f out of [0.72, 0.90)", sameDay)
+	}
+	if !(halfLife > sameDay && halfLife < 1.0) {
+		t.Fatalf("halfLife=%.3f expected between sameDay=%.3f and 1.0", halfLife, sameDay)
+	}
+	if beyondYear != 1 {
+		t.Fatalf("beyondYear=%v want 1", beyondYear)
+	}
+	// Heavy dislikes in the same era remain gently bounded at 0.72.
+	heavy := []eraFeedback{{publishedAt: base, delta: -1}, {publishedAt: base + day, delta: -1}, {publishedAt: base - day, delta: -1}}
+	if got := eraFeedbackMultiplier(base, heavy); got != .72 {
+		t.Fatalf("heavy era dislike=%v want 0.72", got)
+	}
+	// Likes in the same era remain bounded at 1.18.
+	liked := []eraFeedback{{publishedAt: base, delta: 1}, {publishedAt: base + day, delta: 1}}
+	if got := eraFeedbackMultiplier(base, liked); got != 1.18 {
+		t.Fatalf("heavy era like=%v want 1.18", got)
+	}
+}
+
+func TestStratifiedTagFeedbackArtistLocalAndGlobalConsensus(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	seedEligibleArtist(t, s, 1, "approved")
+	seedEligibleArtist(t, s, 2, "approved")
+	seedEligibleArtist(t, s, 3, "approved")
+
+	// Artist 1 has two works with tag "mecha": 101 (disliked) and 102 (sibling).
+	seedSelectionArtwork(t, s, 101, 1, "safe", "non_ai", []string{"mecha"}, 1)
+	seedSelectionArtwork(t, s, 102, 1, "safe", "non_ai", []string{"mecha"}, 1)
+	// Artist 2 and Artist 3 also have works with tag "mecha".
+	seedSelectionArtwork(t, s, 201, 2, "safe", "non_ai", []string{"mecha"}, 1)
+	seedSelectionArtwork(t, s, 301, 3, "safe", "non_ai", []string{"mecha"}, 1)
+
+	if _, err := s.SetImageFeedback(ctx, 101, 0, "dislike"); err != nil {
+		t.Fatal(err)
+	}
+
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fb, err := loadStratifiedFeedback(ctx, tx)
+	if err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	mults, err := s.feedbackMultipliersForSelection(ctx, tx, fb, 4)
+	tx.Rollback()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Single-artist dislike must penalize artist 1's sibling work 102, but NOT artist 2/3.
+	if !(mults[102] > 0 && mults[102] < 1) {
+		t.Fatalf("artist 1 sibling work 102 should be penalized, got %v", mults[102])
+	}
+	if mults[201] != 0 || mults[301] != 0 {
+		t.Fatalf("single-artist dislike leaked to other artists: 201=%v 301=%v", mults[201], mults[301])
+	}
+
+	// Disliking a second distinct artist's "mecha" work activates global tag consensus for artist 3 too.
+	if _, err := s.SetImageFeedback(ctx, 201, 0, "dislike"); err != nil {
+		t.Fatal(err)
+	}
+	tx, err = s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fb, err = loadStratifiedFeedback(ctx, tx)
+	if err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	mults, err = s.feedbackMultipliersForSelection(ctx, tx, fb, 4)
+	tx.Rollback()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !(mults[301] > 0 && mults[301] < 1) {
+		t.Fatalf("two-artist consensus should penalize artist 3's work 301, got %v", mults[301])
 	}
 }

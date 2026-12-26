@@ -133,6 +133,9 @@ func cleanupItems(ctx context.Context, tx *sql.Tx, round int64) ([]domain.Librar
 			if err != nil {
 				return nil, nil, err
 			}
+			if err = markOldWindowSamples(ctx, tx, item.Artist.ID, item.Samples); err != nil {
+				return nil, nil, err
+			}
 			for _, sample := range item.Samples {
 				item.SampleIllustIDs = append(item.SampleIllustIDs, sample.IllustID)
 			}
@@ -333,6 +336,9 @@ func cleanupItems(ctx context.Context, tx *sql.Tx, round int64) ([]domain.Librar
 		if _, err := tx.ExecContext(ctx, `UPDATE library_cleanup_batch SET samples_json=? WHERE artist_id=?`, string(saved), item.Artist.ID); err != nil {
 			return nil, nil, err
 		}
+		if err = markOldWindowSamples(ctx, tx, item.Artist.ID, item.Samples); err != nil {
+			return nil, nil, err
+		}
 	}
 	return items, kept, nil
 }
@@ -402,6 +408,57 @@ const (
 	cleanupSampleLimit    = 9
 	cleanupOldSampleCount = 3
 )
+
+func markOldWindowSamples(ctx context.Context, tx *sql.Tx, artistID int64, samples []domain.LibraryCleanupSample) error {
+	if len(samples) == 0 {
+		return nil
+	}
+	oldSet, err := cleanupOldArtworkWindowSet(ctx, tx, artistID)
+	if err != nil {
+		return err
+	}
+	for i := range samples {
+		samples[i].InOldWindow = oldSet[samples[i].IllustID]
+	}
+	return nil
+}
+
+func cleanupOldArtworkWindowSet(ctx context.Context, tx *sql.Tx, artistID int64) (map[string]bool, error) {
+	var total int64
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*)
+ FROM artworks w
+ WHERE w.artist_id=? AND w.kind<>'manga' AND w.visible=1
+   AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=w.id)`, artistID).Scan(&total); err != nil {
+		return nil, err
+	}
+	if total < 2 {
+		return nil, nil
+	}
+	keep := max(int64(1), (total*9)/10)
+	rows, err := tx.QueryContext(ctx, `WITH ranked AS (
+ SELECT w.id,
+  row_number() OVER (ORDER BY COALESCE(w.published_at,0) DESC, w.id DESC) AS rn
+ FROM artworks w
+ WHERE w.artist_id=? AND w.kind<>'manga' AND w.visible=1
+   AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=w.id)
+)
+SELECT CAST(r.id AS TEXT)
+FROM ranked r
+WHERE r.rn>?`, artistID, keep)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	set := make(map[string]bool, max(0, int(total-keep)))
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		set[id] = true
+	}
+	return set, rows.Err()
+}
 
 func cleanupOldArtworkSamples(ctx context.Context, tx *sql.Tx, artistID int64, maxCount int, exclude map[string]bool) ([]domain.LibraryCleanupSample, error) {
 	if maxCount <= 0 {

@@ -42,6 +42,7 @@ type snapshotFlatWork struct {
 	id         int64
 	artist     int64
 	created    int64
+	published  int64
 	bookmarks  int64 // -1 when NULL
 	views      int64 // -1 when NULL
 	pageStart  uint32
@@ -220,7 +221,7 @@ func (s *Store) rebuildSelectionSnapshotWith(ctx context.Context, reader *sql.DB
 	}
 	// Driving from artists_review -> artworks_artist -> image_pages naturally emits
 	// rows grouped contiguously by artist_id and artwork id without a temp B-tree sort.
-	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.artist_id,p.page_index,p.width,p.height,a.created_at,a.bookmarks,a.views,a.rating,a.ai_status
+	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.artist_id,p.page_index,p.width,p.height,a.created_at,COALESCE(a.published_at,0),a.bookmarks,a.views,a.rating,a.ai_status
  FROM artists ar
  CROSS JOIN artworks a INDEXED BY artworks_artist ON a.artist_id=ar.id
  CROSS JOIN image_pages p ON p.illust_id=a.id
@@ -240,10 +241,10 @@ func (s *Store) rebuildSelectionSnapshotWith(ctx context.Context, reader *sql.DB
 	for rows.Next() {
 		var id, artist int64
 		var page, width, height int
-		var created int64
+		var created, published int64
 		var rating, ai string
 		var bookmarks, views sql.NullInt64
-		if err = rows.Scan(&id, &artist, &page, &width, &height, &created, &bookmarks, &views, &rating, &ai); err != nil {
+		if err = rows.Scan(&id, &artist, &page, &width, &height, &created, &published, &bookmarks, &views, &rating, &ai); err != nil {
 			rows.Close()
 			return
 		}
@@ -274,6 +275,7 @@ func (s *Store) rebuildSelectionSnapshotWith(ctx context.Context, reader *sql.DB
 				id:         id,
 				artist:     artist,
 				created:    created,
+				published:  published,
 				bookmarks:  bm,
 				views:      vw,
 				pageStart:  uint32(len(next.pages)),

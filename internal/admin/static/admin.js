@@ -340,7 +340,10 @@
           const tile = node("button", "sample-tile"); tile.type = "button"; tile.setAttribute("aria-label", "查看作品 " + illustID + " 第 " + (pageIndex + 1) + " 页大图");
           tile.addEventListener("click", () => window.PixivCuratorViewer.open({ id: illustID, artistId: id, pageIndex, pageCount: sample.page_count, pageIndices: sample.page_indices, title: "代表作 " + illustID, artistName: artist.name || "" }));
           const image = node("img", "cover-image"); image.loading = "lazy"; image.decoding = "async"; image.alt = "代表作 " + illustID; image.src = `/admin/api/previews/${encodeURIComponent(illustID)}/${pageIndex}`; tile.append(image);
-          if (sample.reason && sampleBadges[sample.reason]) tile.append(node("span", "sample-badge", sampleBadges[sample.reason]));
+          const labels = [];
+          if (sample.reason && sample.reason !== "old" && sampleBadges[sample.reason]) labels.push(sampleBadges[sample.reason]);
+          if (sample.reason === "old" || sample.in_old_window) labels.push("旧图");
+          if (labels.length) tile.append(node("span", "sample-badge", labels.join(" · ")));
           samples.append(tile);
         });
         if (samples.children.length) card.append(samples);

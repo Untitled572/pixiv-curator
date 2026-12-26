@@ -48,6 +48,7 @@ type LibraryCleanupSample struct {
 	PageCount   int    `json:"page_count,omitempty"`
 	PageIndices []int  `json:"page_indices,omitempty"`
 	Reason      string `json:"reason,omitempty"`
+	InOldWindow bool   `json:"in_old_window,omitempty"`
 }
 
 type LibraryCleanupSummary struct {

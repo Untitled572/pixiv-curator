@@ -450,8 +450,13 @@ func TestLibraryCleanupNineSamplesAndOldArtworkPreviewRefresh(t *testing.T) {
 	}
 	firstWindow := map[string]bool{"1001": true, "1002": true, "1003": true}
 	for i := 6; i < 9; i++ {
-		if samples[i].Reason != "old" || !firstWindow[samples[i].IllustID] {
+		if samples[i].Reason != "old" || !samples[i].InOldWindow || !firstWindow[samples[i].IllustID] {
 			t.Fatalf("sample[%d] expected old artwork in first prune window {1001..1003}, got %+v", i, samples[i])
+		}
+	}
+	for i := 0; i < 6; i++ {
+		if samples[i].InOldWindow != firstWindow[samples[i].IllustID] {
+			t.Fatalf("sample[%d] InOldWindow=%v want %v: %+v", i, samples[i].InOldWindow, firstWindow[samples[i].IllustID], samples[i])
 		}
 	}
 	// Click remove-old-artworks once: drops 1001..1003, remaining 1004..1030.
@@ -468,8 +473,22 @@ func TestLibraryCleanupNineSamplesAndOldArtworkPreviewRefresh(t *testing.T) {
 	}
 	secondWindow := map[string]bool{"1004": true, "1005": true, "1006": true}
 	for i := 6; i < 9; i++ {
-		if nextSamples[i].Reason != "old" || !secondWindow[nextSamples[i].IllustID] {
+		if nextSamples[i].Reason != "old" || !nextSamples[i].InOldWindow || !secondWindow[nextSamples[i].IllustID] {
 			t.Fatalf("nextSamples[%d] expected old artwork in second prune window {1004..1006}, got %+v", i, nextSamples[i])
 		}
+	}
+	// Disliking an old-window artwork puts it in the leading slots and still marks InOldWindow=true.
+	if _, err := s.SetImageFeedback(ctx, 1004, 0, "dislike"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE library_cleanup_batch SET samples_json=NULL WHERE artist_id=1`); err != nil {
+		t.Fatal(err)
+	}
+	_, withDislikedOld, _, err := s.LibraryCleanupReview(ctx)
+	if err != nil || len(withDislikedOld) != 1 || len(withDislikedOld[0].Samples) == 0 {
+		t.Fatalf("reload with disliked old work: %+v err=%v", withDislikedOld, err)
+	}
+	if got := withDislikedOld[0].Samples[0]; got.IllustID != "1004" || got.Reason != "dislike" || !got.InOldWindow {
+		t.Fatalf("expected leading disliked old work to keep Reason=dislike and InOldWindow=true, got %+v", got)
 	}
 }

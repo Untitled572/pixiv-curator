@@ -15,34 +15,86 @@ import (
 )
 
 type stratifiedWork struct {
-	id, artist, created int64
-	bookmarks, views    sql.NullInt64
-	pages               []int
-	multiplier          float64
+	id, artist, created, published int64
+	bookmarks, views               sql.NullInt64
+	pages                          []int
+	multiplier                     float64
 }
 type stratifiedArtist struct {
 	id     int64
 	works  []*stratifiedWork
 	weight float64
 }
-type tagVote struct{ likes, dislikes, documents float64 }
+type tagVote struct {
+	likes, dislikes             float64
+	likeArtists, dislikeArtists int
+}
+type artistTagKey struct {
+	artistID int64
+	tagID    int64
+}
+type eraFeedback struct {
+	publishedAt int64
+	delta       float64
+}
+type stratifiedFeedback struct {
+	globalTags  map[int64]*tagVote
+	artistTags  map[artistTagKey]*tagVote
+	artistVotes map[int64][2]float64
+	artistEras  map[int64][]eraFeedback
+}
 type feedbackTagSnapshot struct {
 	voteKey     string
 	multipliers map[int64]float64
 	expiresAt   time.Time
 }
 
-func voteSignature(votes map[int64]*tagVote) string {
-	ids := make([]int64, 0, len(votes))
-	for id := range votes {
+func voteSignature(fb stratifiedFeedback) string {
+	ids := make([]int64, 0, len(fb.globalTags))
+	for id := range fb.globalTags {
 		ids = append(ids, id)
 	}
 	slices.Sort(ids)
+	akeys := make([]artistTagKey, 0, len(fb.artistTags))
+	for k := range fb.artistTags {
+		akeys = append(akeys, k)
+	}
+	slices.SortFunc(akeys, func(a, b artistTagKey) int {
+		if a.artistID != b.artistID {
+			if a.artistID < b.artistID {
+				return -1
+			}
+			return 1
+		}
+		if a.tagID < b.tagID {
+			return -1
+		}
+		if a.tagID > b.tagID {
+			return 1
+		}
+		return 0
+	})
 	var b strings.Builder
-	b.Grow(len(ids) * 16)
+	b.Grow(len(ids)*20 + len(akeys)*20)
 	for _, id := range ids {
-		v := votes[id]
+		v := fb.globalTags[id]
 		b.WriteString(strconv.FormatInt(id, 10))
+		b.WriteByte(':')
+		b.WriteString(strconv.FormatInt(int64(v.likes), 10))
+		b.WriteByte(':')
+		b.WriteString(strconv.FormatInt(int64(v.dislikes), 10))
+		b.WriteByte(':')
+		b.WriteString(strconv.Itoa(v.likeArtists))
+		b.WriteByte(':')
+		b.WriteString(strconv.Itoa(v.dislikeArtists))
+		b.WriteByte(';')
+	}
+	b.WriteByte('|')
+	for _, k := range akeys {
+		v := fb.artistTags[k]
+		b.WriteString(strconv.FormatInt(k.artistID, 10))
+		b.WriteByte(',')
+		b.WriteString(strconv.FormatInt(k.tagID, 10))
 		b.WriteByte(':')
 		b.WriteString(strconv.FormatInt(int64(v.likes), 10))
 		b.WriteByte(':')
@@ -52,30 +104,78 @@ func voteSignature(votes map[int64]*tagVote) string {
 	return b.String()
 }
 
+// artistFeedbackMultiplier applies a gentle, thresholded artist-level weight so
+// 1-2 dislikes (e.g. a single disliked era or promo page) barely penalize the
+// artist while repeated net dislikes gradually lower their share.
+func artistFeedbackMultiplier(likes, dislikes float64) float64 {
+	net := likes - dislikes
+	if net > 0 {
+		return math.Min(1.28, math.Exp(.25*net/(likes+dislikes+10)))
+	}
+	if net == 0 {
+		return 1
+	}
+	d := -net
+	if d <= 1 {
+		return .95
+	}
+	if d <= 2 {
+		return .88
+	}
+	return math.Max(.35, math.Exp(-.14*(d-1)))
+}
+
+// eraFeedbackMultiplier gently adjusts works published near liked/disliked
+// works of the same artist (90-day half-life, ignored beyond 365 days, clamped
+// to [0.72, 1.18]).
+func eraFeedbackMultiplier(publishedAt int64, eras []eraFeedback) float64 {
+	if publishedAt <= 0 || len(eras) == 0 {
+		return 1
+	}
+	const dayMs = float64(24 * time.Hour / time.Millisecond)
+	score := 0.0
+	for _, e := range eras {
+		if e.publishedAt <= 0 {
+			continue
+		}
+		diffDays := math.Abs(float64(publishedAt-e.publishedAt)) / dayMs
+		if diffDays > 365 {
+			continue
+		}
+		score += e.delta * math.Pow(.5, diffDays/90.0)
+	}
+	if math.Abs(score) < 1e-6 {
+		return 1
+	}
+	return math.Max(.72, math.Min(1.18, math.Exp(.18*score)))
+}
+
 // feedbackMultipliersForSelection precomputes and caches per-artwork tag bias
-// multipliers so each /random call does an O(1) map lookup instead of scanning
-// hundreds of thousands of artwork_tags rows on every request.
-func (s *Store) feedbackMultipliersForSelection(ctx context.Context, tx *sql.Tx, votes map[int64]*tagVote, workCount int) (map[int64]float64, error) {
-	sig := voteSignature(votes)
+// multipliers combining artist-scoped tag feedback with cross-artist global tag
+// consensus (requiring >= 2 distinct artists before a tag affects other artists).
+func (s *Store) feedbackMultipliersForSelection(ctx context.Context, tx *sql.Tx, fb stratifiedFeedback, workCount int) (map[int64]float64, error) {
+	sig := voteSignature(fb)
 	now := time.Now()
 	if cached := s.stratifiedFeedbackTags.Load(); cached != nil && now.Before(cached.expiresAt) && cached.voteKey == sig {
 		return cached.multipliers, nil
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT at.illust_id,at.tag_id FROM artwork_tags at
+	rows, err := tx.QueryContext(ctx, `SELECT at.illust_id,a.artist_id,at.tag_id
+		FROM artwork_tags at
+		JOIN artworks a ON a.id=at.illust_id
 		WHERE at.tag_id IN (SELECT DISTINCT v.tag_id FROM image_feedback f CROSS JOIN artwork_tags v ON v.illust_id=f.illust_id)`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	docCounts := make(map[int64]float64, len(votes))
-	type pair struct{ workID, tagID int64 }
+	docCounts := make(map[int64]float64, len(fb.globalTags))
+	type pair struct{ workID, artistID, tagID int64 }
 	pairs := make([]pair, 0, 1024)
 	for rows.Next() {
 		var p pair
-		if err = rows.Scan(&p.workID, &p.tagID); err != nil {
+		if err = rows.Scan(&p.workID, &p.artistID, &p.tagID); err != nil {
 			return nil, err
 		}
-		if _, ok := votes[p.tagID]; !ok {
+		if _, ok := fb.globalTags[p.tagID]; !ok {
 			continue
 		}
 		docCounts[p.tagID]++
@@ -85,29 +185,62 @@ func (s *Store) feedbackMultipliersForSelection(ctx context.Context, tx *sql.Tx,
 		return nil, err
 	}
 	totalDocs := float64(max(1, workCount))
-	type accum struct{ bias, norm float64 }
-	acc := make(map[int64]accum, len(pairs)/4+1)
-	idfByTag := make(map[int64]float64, len(votes))
-	biasByTag := make(map[int64]float64, len(votes))
-	for tagID, v := range votes {
-		n := v.likes + v.dislikes
+	idfByTag := make(map[int64]float64, len(fb.globalTags))
+	globalBiasByTag := make(map[int64]float64, len(fb.globalTags))
+	for tagID, v := range fb.globalTags {
 		idf := math.Log(1 + totalDocs/(1+docCounts[tagID]))
 		idfByTag[tagID] = idf
-		biasByTag[tagID] = idf * ((v.likes - v.dislikes) / (n + 30))
+		net := v.likes - v.dislikes
+		// Require cross-artist consensus (>= 2 distinct artists) before letting
+		// a tag bias works from unrelated artists.
+		if (net < 0 && v.dislikeArtists >= 2) || (net > 0 && v.likeArtists >= 2) {
+			n := v.likes + v.dislikes
+			globalBiasByTag[tagID] = idf * (net / (n + 20))
+		}
 	}
+	artistBiasByTag := make(map[artistTagKey]float64, len(fb.artistTags))
+	for k, v := range fb.artistTags {
+		idf := idfByTag[k.tagID]
+		if idf <= 0 {
+			continue
+		}
+		net := v.likes - v.dislikes
+		if net != 0 {
+			artistBiasByTag[k] = idf * (net / (v.likes + v.dislikes + 5))
+		}
+	}
+	type accum struct {
+		globalBias, globalNorm float64
+		artistBias, artistNorm float64
+	}
+	acc := make(map[int64]accum, len(pairs)/4+1)
 	for _, p := range pairs {
+		idf := idfByTag[p.tagID]
 		cur := acc[p.workID]
-		cur.bias += biasByTag[p.tagID]
-		cur.norm += idfByTag[p.tagID]
-		acc[p.workID] = cur
+		if gb, ok := globalBiasByTag[p.tagID]; ok {
+			cur.globalBias += gb
+			cur.globalNorm += idf
+		}
+		if ab, ok := artistBiasByTag[artistTagKey{p.artistID, p.tagID}]; ok {
+			cur.artistBias += ab
+			cur.artistNorm += idf
+		}
+		if cur.globalNorm > 0 || cur.artistNorm > 0 {
+			acc[p.workID] = cur
+		}
 	}
 	multipliers := make(map[int64]float64, len(acc))
 	for workID, a := range acc {
-		if a.norm > 0 {
-			m := math.Max(.75, math.Min(1.35, math.Exp(.35*a.bias/a.norm)))
-			if math.Abs(m-1) > 1e-6 {
-				multipliers[workID] = m
-			}
+		m := 1.0
+		if a.globalNorm > 0 {
+			m *= math.Max(.78, math.Min(1.30, math.Exp(.30*a.globalBias/a.globalNorm)))
+		}
+		if a.artistNorm > 0 {
+			m *= math.Max(.65, math.Min(1.30, math.Exp(.35*a.artistBias/a.artistNorm)))
+		}
+		m = math.Max(.60, math.Min(1.45, m))
+		if math.Abs(m-1) > 1e-6 {
+			multipliers[workID] = m
 		}
 	}
 	s.stratifiedFeedbackTags.Store(&feedbackTagSnapshot{
@@ -127,7 +260,7 @@ func (s *Store) chooseStratified(ctx context.Context, tx *sql.Tx, rules domain.S
 	} else if ok {
 		return s.chooseStratifiedFromSnapshot(ctx, tx, snap, stale, rules, where, args, recentIDs)
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.artist_id,p.page_index,a.created_at,a.bookmarks,a.views FROM artists ar JOIN artworks a ON a.artist_id=ar.id JOIN image_pages p ON p.illust_id=a.id WHERE `+where, args...)
+	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.artist_id,p.page_index,a.created_at,COALESCE(a.published_at,0),a.bookmarks,a.views FROM artists ar JOIN artworks a ON a.artist_id=ar.id JOIN image_pages p ON p.illust_id=a.id WHERE `+where, args...)
 	if err != nil {
 		return selectionPage{}, err
 	}
@@ -135,15 +268,15 @@ func (s *Store) chooseStratified(ctx context.Context, tx *sql.Tx, rules domain.S
 	for rows.Next() {
 		var id, artist int64
 		var page int
-		var created int64
+		var created, published int64
 		var bookmarks, views sql.NullInt64
-		if err = rows.Scan(&id, &artist, &page, &created, &bookmarks, &views); err != nil {
+		if err = rows.Scan(&id, &artist, &page, &created, &published, &bookmarks, &views); err != nil {
 			rows.Close()
 			return selectionPage{}, err
 		}
 		w := works[id]
 		if w == nil {
-			w = &stratifiedWork{id: id, artist: artist, created: created, bookmarks: bookmarks, views: views, multiplier: 1}
+			w = &stratifiedWork{id: id, artist: artist, created: created, published: published, bookmarks: bookmarks, views: views, multiplier: 1}
 			works[w.id] = w
 		}
 		w.pages = append(w.pages, page)
@@ -169,13 +302,13 @@ func (s *Store) chooseStratifiedFromSnapshot(ctx context.Context, tx *sql.Tx, sn
 	if err != nil {
 		return selectionPage{}, err
 	}
-	votes, artistVotes, err := loadStratifiedFeedback(ctx, tx)
+	fb, err := loadStratifiedFeedback(ctx, tx)
 	if err != nil {
 		return selectionPage{}, err
 	}
 	var tagMultipliers map[int64]float64
-	if len(votes) > 0 {
-		tagMultipliers, err = s.feedbackMultipliersForSelection(ctx, tx, votes, len(snap.works))
+	if len(fb.globalTags) > 0 {
+		tagMultipliers, err = s.feedbackMultipliersForSelection(ctx, tx, fb, len(snap.works))
 		if err != nil {
 			return selectionPage{}, err
 		}
@@ -262,8 +395,8 @@ func (s *Store) chooseStratifiedFromSnapshot(ctx context.Context, tx *sql.Tx, sn
 		if n == 0 {
 			continue
 		}
-		v := artistVotes[sl.id]
-		artistFeedback := math.Exp(.2 * (v[0] - v[1]) / (v[0] + v[1] + 30))
+		v := fb.artistVotes[sl.id]
+		artistFeedback := artistFeedbackMultiplier(v[0], v[1])
 		factor := cooldownFactor(now, artistExposure[sl.id], 3*time.Hour, 12*time.Hour, .6, .8)
 		artistWeights[i] = math.Sqrt(float64(n)) * artistFeedback * factor
 		activeSlots++
@@ -276,6 +409,7 @@ func (s *Store) chooseStratifiedFromSnapshot(ctx context.Context, tx *sql.Tx, sn
 			break
 		}
 		a := snap.artists[slots[chosenSlotIdx].idx]
+		artistEras := fb.artistEras[a.id]
 		artistWorks := make([]stratifiedWork, 0, int(a.workEnd-a.workStart))
 		var rates []float64
 		for wi := a.workStart; wi < a.workEnd; wi++ {
@@ -300,6 +434,7 @@ func (s *Store) chooseStratifiedFromSnapshot(ctx context.Context, tx *sql.Tx, sn
 			if m := tagMultipliers[fw.id]; m > 0 {
 				mult = m
 			}
+			mult *= eraFeedbackMultiplier(fw.published, artistEras)
 			mult *= cooldownFactor(now, workExposure[fw.id], 24*time.Hour, 7*24*time.Hour, .25, .40)
 			if rules.Strategy == "popular" && fw.views > 0 && fw.bookmarks >= 0 {
 				rates = append(rates, float64(fw.bookmarks)/float64(fw.views))
@@ -375,57 +510,104 @@ func snapshotWorkHasAllowedPage(snap *selectionSnapshot, fw *snapshotFlatWork, o
 	return false
 }
 
-func loadStratifiedFeedback(ctx context.Context, tx *sql.Tx) (map[int64]*tagVote, map[int64][2]float64, error) {
-	votes := map[int64]*tagVote{}
-	artistVotes := map[int64][2]float64{}
-	rows, err := tx.QueryContext(ctx, `SELECT f.value,at.tag_id FROM image_feedback f CROSS JOIN artworks a ON a.id=f.illust_id AND a.visible=1 AND a.kind<>'manga' JOIN artwork_tags at ON at.illust_id=f.illust_id WHERE EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=f.illust_id AND p.page_index=f.page_index AND p.media_state='indexed')`)
+func loadStratifiedFeedback(ctx context.Context, tx *sql.Tx) (stratifiedFeedback, error) {
+	fb := stratifiedFeedback{
+		globalTags:  map[int64]*tagVote{},
+		artistTags:  map[artistTagKey]*tagVote{},
+		artistVotes: map[int64][2]float64{},
+		artistEras:  map[int64][]eraFeedback{},
+	}
+	likeArtistsByTag := map[int64]map[int64]struct{}{}
+	dislikeArtistsByTag := map[int64]map[int64]struct{}{}
+
+	rows, err := tx.QueryContext(ctx, `SELECT f.value,a.artist_id,at.tag_id
+		FROM image_feedback f
+		CROSS JOIN artworks a ON a.id=f.illust_id AND a.visible=1 AND a.kind<>'manga'
+		JOIN artwork_tags at ON at.illust_id=f.illust_id
+		WHERE EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=f.illust_id AND p.page_index=f.page_index AND p.media_state='indexed')`)
 	if err != nil {
-		return nil, nil, err
+		return fb, err
 	}
 	for rows.Next() {
 		var value string
-		var tag int64
-		if err = rows.Scan(&value, &tag); err != nil {
+		var artistID, tag int64
+		if err = rows.Scan(&value, &artistID, &tag); err != nil {
 			rows.Close()
-			return nil, nil, err
+			return fb, err
 		}
-		v := votes[tag]
+		v := fb.globalTags[tag]
 		if v == nil {
 			v = &tagVote{}
-			votes[tag] = v
+			fb.globalTags[tag] = v
+		}
+		ak := artistTagKey{artistID: artistID, tagID: tag}
+		av := fb.artistTags[ak]
+		if av == nil {
+			av = &tagVote{}
+			fb.artistTags[ak] = av
 		}
 		if value == "like" {
 			v.likes++
+			av.likes++
+			if likeArtistsByTag[tag] == nil {
+				likeArtistsByTag[tag] = map[int64]struct{}{}
+			}
+			likeArtistsByTag[tag][artistID] = struct{}{}
 		} else {
 			v.dislikes++
+			av.dislikes++
+			if dislikeArtistsByTag[tag] == nil {
+				dislikeArtistsByTag[tag] = map[int64]struct{}{}
+			}
+			dislikeArtistsByTag[tag][artistID] = struct{}{}
 		}
 	}
 	if err = rows.Close(); err != nil {
-		return nil, nil, err
+		return fb, err
 	}
 	if err = rows.Err(); err != nil {
-		return nil, nil, err
+		return fb, err
 	}
-	rows, err = tx.QueryContext(ctx, `SELECT a.artist_id,SUM(CASE f.value WHEN 'like' THEN 1 ELSE 0 END),SUM(CASE f.value WHEN 'dislike' THEN 1 ELSE 0 END) FROM image_feedback f CROSS JOIN artworks a ON a.id=f.illust_id WHERE a.visible=1 AND a.kind<>'manga' AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=f.illust_id AND p.page_index=f.page_index AND p.media_state='indexed') GROUP BY a.artist_id`)
+	for tag, v := range fb.globalTags {
+		v.likeArtists = len(likeArtistsByTag[tag])
+		v.dislikeArtists = len(dislikeArtistsByTag[tag])
+	}
+
+	rows, err = tx.QueryContext(ctx, `SELECT a.artist_id,f.value,COALESCE(a.published_at,0)
+		FROM image_feedback f
+		CROSS JOIN artworks a ON a.id=f.illust_id
+		WHERE a.visible=1 AND a.kind<>'manga'
+		  AND EXISTS(SELECT 1 FROM image_pages p WHERE p.illust_id=f.illust_id AND p.page_index=f.page_index AND p.media_state='indexed')`)
 	if err != nil {
-		return nil, nil, err
+		return fb, err
 	}
 	for rows.Next() {
-		var id int64
-		var pos, neg float64
-		if err = rows.Scan(&id, &pos, &neg); err != nil {
+		var id, published int64
+		var value string
+		if err = rows.Scan(&id, &value, &published); err != nil {
 			rows.Close()
-			return nil, nil, err
+			return fb, err
 		}
-		artistVotes[id] = [2]float64{pos, neg}
+		cur := fb.artistVotes[id]
+		delta := -1.0
+		if value == "like" {
+			cur[0]++
+			delta = 1.0
+		} else {
+			cur[1]++
+		}
+		fb.artistVotes[id] = cur
+		if published > 0 {
+			fb.artistEras[id] = append(fb.artistEras[id], eraFeedback{publishedAt: published, delta: delta})
+		}
 	}
 	if err = rows.Close(); err != nil {
-		return nil, nil, err
+		return fb, err
 	}
 	if err = rows.Err(); err != nil {
-		return nil, nil, err
+		return fb, err
 	}
-	return votes, artistVotes, nil
+	return fb, nil
 }
 
 func loadStratifiedExposures(ctx context.Context, tx *sql.Tx, orientation string, now time.Time) (map[int64]int64, map[int64]int64, error) {
@@ -471,13 +653,13 @@ func loadStratifiedExposures(ctx context.Context, tx *sql.Tx, orientation string
 }
 
 func (s *Store) chooseStratifiedFromWorks(ctx context.Context, tx *sql.Tx, rules domain.SelectionRules, where string, args []any, works map[int64]*stratifiedWork) (selectionPage, error) {
-	votes, artistVotes, err := loadStratifiedFeedback(ctx, tx)
+	fb, err := loadStratifiedFeedback(ctx, tx)
 	if err != nil {
 		return selectionPage{}, err
 	}
 	var tagMultipliers map[int64]float64
-	if len(votes) > 0 {
-		tagMultipliers, err = s.feedbackMultipliersForSelection(ctx, tx, votes, len(works))
+	if len(fb.globalTags) > 0 {
+		tagMultipliers, err = s.feedbackMultipliersForSelection(ctx, tx, fb, len(works))
 		if err != nil {
 			return selectionPage{}, err
 		}
@@ -507,6 +689,7 @@ func (s *Store) chooseStratifiedFromWorks(ctx context.Context, tx *sql.Tx, rules
 		if m := tagMultipliers[w.id]; m > 0 {
 			w.multiplier = m
 		}
+		w.multiplier *= eraFeedbackMultiplier(w.published, fb.artistEras[w.artist])
 		if rules.Strategy == "popular" && median > 0 && w.views.Valid && w.views.Int64 > 0 && w.bookmarks.Valid && w.bookmarks.Int64 >= 0 {
 			rate := (float64(w.bookmarks.Int64) + median*1000) / (float64(w.views.Int64) + 1000)
 			w.multiplier *= math.Max(.5, math.Min(2, rate/median))
@@ -542,7 +725,7 @@ func (s *Store) chooseStratifiedFromWorks(ctx context.Context, tx *sql.Tx, rules
 	}
 	// Fetch full page data only after selection and recheck live eligibility.
 	for len(pool) > 0 {
-		picked := stratifiedLottery(pool, artistVotes, artistCooling)
+		picked := stratifiedLottery(pool, fb.artistVotes, artistCooling)
 		pointArgs := append(append([]any(nil), args...), picked.page.IllustID, picked.page.PageIndex)
 		rows, err := querySelectionRows(ctx, tx, selectionPageQuery(appendAnd(where, "p.illust_id=? AND p.page_index=?"), ""), pointArgs)
 		if err != nil {
@@ -592,7 +775,7 @@ func stratifiedLottery(pool []*stratifiedWork, votes map[int64][2]float64, cooli
 			sumPM += p * w.multiplier
 		}
 		v := votes[a.id]
-		artistFeedback := math.Exp(.2 * (v[0] - v[1]) / (v[0] + v[1] + 30))
+		artistFeedback := artistFeedbackMultiplier(v[0], v[1])
 		factor := cooling[a.id]
 		if factor == 0 {
 			factor = 1
