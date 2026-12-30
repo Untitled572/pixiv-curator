@@ -30,7 +30,7 @@ func TestStratifiedWeightingAndPageDamping(t *testing.T) {
 			const n = 30000
 			count := 0
 			for i := 0; i < n; i++ {
-				if stratifiedLottery([]*stratifiedWork{a, b}, nil, nil).page.ArtistID == 1 {
+				if stratifiedLottery([]*stratifiedWork{a, b}, nil, nil, nil).page.ArtistID == 1 {
 					count++
 				}
 			}
@@ -116,20 +116,22 @@ func TestArtistFeedbackMultiplierThresholds(t *testing.T) {
 	if got := artistFeedbackMultiplier(0, 0); got != 1 {
 		t.Fatalf("neutral=%v want 1", got)
 	}
-	if got := artistFeedbackMultiplier(0, 1); got != .95 {
-		t.Fatalf("1 dislike=%v want 0.95", got)
+	if got := artistFeedbackMultiplier(0, 1); got != .92 {
+		t.Fatalf("1 dislike=%v want 0.92", got)
 	}
-	if got := artistFeedbackMultiplier(0, 2); got != .88 {
-		t.Fatalf("2 dislikes=%v want 0.88", got)
+	if got := artistFeedbackMultiplier(0, 2); got != .82 {
+		t.Fatalf("2 dislikes=%v want 0.82", got)
 	}
-	d3 := artistFeedbackMultiplier(0, 3)
+	if got := artistFeedbackMultiplier(0, 3); got != .72 {
+		t.Fatalf("3 dislikes=%v want 0.72", got)
+	}
 	d5 := artistFeedbackMultiplier(0, 5)
 	d20 := artistFeedbackMultiplier(0, 20)
-	if !(d3 < .80 && d3 > .70 && d5 < d3 && d20 == .35) {
-		t.Fatalf("unexpected decay: d3=%.3f d5=%.3f d20=%.3f", d3, d5, d20)
+	if !(d5 < .72 && d5 >= .50 && d20 == .50) {
+		t.Fatalf("unexpected decay: d5=%.3f d20=%.3f", d5, d20)
 	}
-	if l3 := artistFeedbackMultiplier(3, 0); l3 <= 1.0 || l3 > 1.28 {
-		t.Fatalf("3 likes=%.3f out of (1, 1.28]", l3)
+	if l3 := artistFeedbackMultiplier(3, 0); l3 <= 1.0 || l3 > 1.20 {
+		t.Fatalf("3 likes=%.3f out of (1, 1.20]", l3)
 	}
 }
 
@@ -144,8 +146,8 @@ func TestEraFeedbackMultiplierWindowAndBounds(t *testing.T) {
 	sameDay := eraFeedbackMultiplier(base, eras)
 	halfLife := eraFeedbackMultiplier(base+90*day, eras)
 	beyondYear := eraFeedbackMultiplier(base+400*day, eras)
-	if !(sameDay >= .72 && sameDay < .90) {
-		t.Fatalf("sameDay=%.3f out of [0.72, 0.90)", sameDay)
+	if !(sameDay >= .78 && sameDay < .92) {
+		t.Fatalf("sameDay=%.3f out of [0.78, 0.92)", sameDay)
 	}
 	if !(halfLife > sameDay && halfLife < 1.0) {
 		t.Fatalf("halfLife=%.3f expected between sameDay=%.3f and 1.0", halfLife, sameDay)
@@ -153,33 +155,39 @@ func TestEraFeedbackMultiplierWindowAndBounds(t *testing.T) {
 	if beyondYear != 1 {
 		t.Fatalf("beyondYear=%v want 1", beyondYear)
 	}
-	// Heavy dislikes in the same era remain gently bounded at 0.72.
 	heavy := []eraFeedback{{publishedAt: base, delta: -1}, {publishedAt: base + day, delta: -1}, {publishedAt: base - day, delta: -1}}
-	if got := eraFeedbackMultiplier(base, heavy); got != .72 {
-		t.Fatalf("heavy era dislike=%v want 0.72", got)
+	if got := eraFeedbackMultiplier(base, heavy); got != .78 {
+		t.Fatalf("heavy era dislike=%v want 0.78", got)
 	}
-	// Likes in the same era remain bounded at 1.18.
 	liked := []eraFeedback{{publishedAt: base, delta: 1}, {publishedAt: base + day, delta: 1}}
-	if got := eraFeedbackMultiplier(base, liked); got != 1.18 {
-		t.Fatalf("heavy era like=%v want 1.18", got)
+	if got := eraFeedbackMultiplier(base, liked); got != 1.15 {
+		t.Fatalf("heavy era like=%v want 1.15", got)
 	}
 }
 
-func TestStratifiedTagFeedbackArtistLocalAndGlobalConsensus(t *testing.T) {
+func TestStratifiedFeedbackDislikesIgnoreTagsAndRouteByPagePosition(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t)
 	seedEligibleArtist(t, s, 1, "approved")
 	seedEligibleArtist(t, s, 2, "approved")
 	seedEligibleArtist(t, s, 3, "approved")
 
-	// Artist 1 has two works with tag "mecha": 101 (disliked) and 102 (sibling).
-	seedSelectionArtwork(t, s, 101, 1, "safe", "non_ai", []string{"mecha"}, 1)
+	// Artist 1: work 101 (3 pages, last page disliked -> promo), work 102 (1 page, tag "mecha").
+	// Artist 2: work 201 (1 page, liked with tag "mecha").
+	// Artist 3: work 301 (1 page, tag "mecha", liked later for global consensus), work 302 (1 page, tag "mecha").
+	seedSelectionArtwork(t, s, 101, 1, "safe", "non_ai", []string{"mecha"}, 3)
 	seedSelectionArtwork(t, s, 102, 1, "safe", "non_ai", []string{"mecha"}, 1)
-	// Artist 2 and Artist 3 also have works with tag "mecha".
 	seedSelectionArtwork(t, s, 201, 2, "safe", "non_ai", []string{"mecha"}, 1)
 	seedSelectionArtwork(t, s, 301, 3, "safe", "non_ai", []string{"mecha"}, 1)
+	seedSelectionArtwork(t, s, 302, 3, "safe", "non_ai", []string{"mecha"}, 1)
 
-	if _, err := s.SetImageFeedback(ctx, 101, 0, "dislike"); err != nil {
+	// Disliking artist 1's multi-page last page (page 2 of 3) must NOT penalize tags or artist 1's overall vote,
+	// and must record lastPageDislikes=1.
+	if _, err := s.SetImageFeedback(ctx, 101, 2, "dislike"); err != nil {
+		t.Fatal(err)
+	}
+	// Disliking artist 2's single-page work must NOT penalize tags either, only artist 2's vote.
+	if _, err := s.SetImageFeedback(ctx, 201, 0, "dislike"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -192,21 +200,24 @@ func TestStratifiedTagFeedbackArtistLocalAndGlobalConsensus(t *testing.T) {
 		tx.Rollback()
 		t.Fatal(err)
 	}
-	mults, err := s.feedbackMultipliersForSelection(ctx, tx, fb, 4)
+	mults, err := s.feedbackMultipliersForSelection(ctx, tx, fb, 5)
 	tx.Rollback()
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Single-artist dislike must penalize artist 1's sibling work 102, but NOT artist 2/3.
-	if !(mults[102] > 0 && mults[102] < 1) {
-		t.Fatalf("artist 1 sibling work 102 should be penalized, got %v", mults[102])
+	if len(mults) != 0 {
+		t.Fatalf("dislikes must not create tag multipliers, got %+v", mults)
 	}
-	if mults[201] != 0 || mults[301] != 0 {
-		t.Fatalf("single-artist dislike leaked to other artists: 201=%v 301=%v", mults[201], mults[301])
+	if fb.artistVotes[1][1] != 0 || fb.artistPages[1].lastPageDislikes != 1 {
+		t.Fatalf("artist 1 last-page dislike should route only to page penalty: votes=%v penalty=%+v", fb.artistVotes[1], fb.artistPages[1])
+	}
+	if fb.artistVotes[2][1] != 1 || fb.artistPages[2].lastPageDislikes != 0 {
+		t.Fatalf("artist 2 single-page dislike should route to artist vote: votes=%v penalty=%+v", fb.artistVotes[2], fb.artistPages[2])
 	}
 
-	// Disliking a second distinct artist's "mecha" work activates global tag consensus for artist 3 too.
-	if _, err := s.SetImageFeedback(ctx, 201, 0, "dislike"); err != nil {
+	// Liking a tag on artist 3 boosts artist 3's sibling work 302, not artist 1 yet;
+	// liking the same tag on artist 1 too activates gentle global consensus (<=1.20).
+	if _, err := s.SetImageFeedback(ctx, 301, 0, "like"); err != nil {
 		t.Fatal(err)
 	}
 	tx, err = s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -218,12 +229,33 @@ func TestStratifiedTagFeedbackArtistLocalAndGlobalConsensus(t *testing.T) {
 		tx.Rollback()
 		t.Fatal(err)
 	}
-	mults, err = s.feedbackMultipliersForSelection(ctx, tx, fb, 4)
+	mults, err = s.feedbackMultipliersForSelection(ctx, tx, fb, 5)
 	tx.Rollback()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !(mults[301] > 0 && mults[301] < 1) {
-		t.Fatalf("two-artist consensus should penalize artist 3's work 301, got %v", mults[301])
+	if !(mults[302] > 1 && mults[302] <= 1.15) || mults[102] != 0 {
+		t.Fatalf("single-artist like should boost only artist 3 sibling: 302=%v 102=%v", mults[302], mults[102])
+	}
+
+	if _, err := s.SetImageFeedback(ctx, 102, 0, "like"); err != nil {
+		t.Fatal(err)
+	}
+	tx, err = s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fb, err = loadStratifiedFeedback(ctx, tx)
+	if err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	mults, err = s.feedbackMultipliersForSelection(ctx, tx, fb, 5)
+	tx.Rollback()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !(mults[201] > 1 && mults[201] <= 1.15) || !(mults[302] > 1 && mults[302] <= 1.20) {
+		t.Fatalf("two-artist like consensus out of bounds: 201=%v 302=%v", mults[201], mults[302])
 	}
 }

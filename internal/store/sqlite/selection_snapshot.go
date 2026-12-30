@@ -47,6 +47,7 @@ type snapshotFlatWork struct {
 	views      int64 // -1 when NULL
 	pageStart  uint32
 	pageEnd    uint32
+	pageCount  uint16
 	rating     uint8
 	ai         uint8
 	orientMask uint8
@@ -221,7 +222,7 @@ func (s *Store) rebuildSelectionSnapshotWith(ctx context.Context, reader *sql.DB
 	}
 	// Driving from artists_review -> artworks_artist -> image_pages naturally emits
 	// rows grouped contiguously by artist_id and artwork id without a temp B-tree sort.
-	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.artist_id,p.page_index,p.width,p.height,a.created_at,COALESCE(a.published_at,0),a.bookmarks,a.views,a.rating,a.ai_status
+	rows, err := tx.QueryContext(ctx, `SELECT a.id,a.artist_id,p.page_index,p.width,p.height,a.created_at,COALESCE(a.published_at,0),a.bookmarks,a.views,a.rating,a.ai_status,a.page_count
  FROM artists ar
  CROSS JOIN artworks a INDEXED BY artworks_artist ON a.artist_id=ar.id
  CROSS JOIN image_pages p ON p.illust_id=a.id
@@ -240,11 +241,11 @@ func (s *Store) rebuildSelectionSnapshotWith(ctx context.Context, reader *sql.DB
 	var curWork int64 = -1
 	for rows.Next() {
 		var id, artist int64
-		var page, width, height int
+		var page, width, height, pageCount int
 		var created, published int64
 		var rating, ai string
 		var bookmarks, views sql.NullInt64
-		if err = rows.Scan(&id, &artist, &page, &width, &height, &created, &published, &bookmarks, &views, &rating, &ai); err != nil {
+		if err = rows.Scan(&id, &artist, &page, &width, &height, &created, &published, &bookmarks, &views, &rating, &ai, &pageCount); err != nil {
 			rows.Close()
 			return
 		}
@@ -271,6 +272,14 @@ func (s *Store) rebuildSelectionSnapshotWith(ctx context.Context, reader *sql.DB
 			if views.Valid {
 				vw = views.Int64
 			}
+			pc := uint16(0)
+			if pageCount > 0 {
+				if pageCount > 65535 {
+					pc = 65535
+				} else {
+					pc = uint16(pageCount)
+				}
+			}
 			next.works = append(next.works, snapshotFlatWork{
 				id:         id,
 				artist:     artist,
@@ -280,6 +289,7 @@ func (s *Store) rebuildSelectionSnapshotWith(ctx context.Context, reader *sql.DB
 				views:      vw,
 				pageStart:  uint32(len(next.pages)),
 				pageEnd:    uint32(len(next.pages)),
+				pageCount:  pc,
 				rating:     encodeRatingBit(rating),
 				ai:         encodeAIBit(ai),
 				orientMask: snapOrientAny,
