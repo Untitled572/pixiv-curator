@@ -31,9 +31,10 @@ func (s *Store) Accounts(ctx context.Context) ([]domain.Account, error) {
  COALESCE((SELECT state FROM jobs WHERE kind='sync_following' AND json_extract(payload_json,'$.account_id')=a.id ORDER BY created_at DESC,rowid DESC LIMIT 1),'pending'),
  COALESCE((SELECT MAX(updated_at) FROM jobs WHERE kind='sync_following' AND json_extract(payload_json,'$.account_id')=a.id AND state='succeeded'),0),
  COALESCE((SELECT error_code FROM jobs WHERE kind='sync_following' AND json_extract(payload_json,'$.account_id')=a.id ORDER BY created_at DESC,rowid DESC LIMIT 1),''),
- a.is_default,a.follow_on_approve,
+ a.is_default,a.follow_on_approve,a.bookmark_on_like,a.bookmark_visibility,
  (SELECT COUNT(*) FROM account_artists aa WHERE aa.account_id=a.id AND aa.followed=1),
  (SELECT COUNT(*) FROM jobs j WHERE j.kind='follow_artist' AND json_extract(j.payload_json,'$.account_id')=a.id AND j.state IN ('pending','running','retry_wait','paused_auth') AND j.cancel_requested=0),
+ (SELECT COUNT(*) FROM jobs j WHERE j.kind='bookmark_artwork' AND json_extract(j.payload_json,'$.account_id')=a.id AND j.state IN ('pending','running','retry_wait','paused_auth') AND j.cancel_requested=0),
  (SELECT COUNT(*) FROM account_artists aa WHERE aa.account_id=a.id AND aa.followed=1 AND aa.visibility='private')
  FROM accounts a WHERE a.deleted=0 ORDER BY a.is_default DESC,a.created_at,a.id`)
 	if err != nil {
@@ -43,7 +44,7 @@ func (s *Store) Accounts(ctx context.Context) ([]domain.Account, error) {
 	result := []domain.Account{}
 	for rows.Next() {
 		var a domain.Account
-		if err = rows.Scan(&a.ID, &a.Name, &a.PixivID, &a.TokenFile, &a.SyncState, &a.LastSyncedAt, &a.ErrorCode, &a.IsDefault, &a.FollowOnApprove, &a.FollowedArtists, &a.PendingFollows, &a.PrivateFollowedArtists); err != nil {
+		if err = rows.Scan(&a.ID, &a.Name, &a.PixivID, &a.TokenFile, &a.SyncState, &a.LastSyncedAt, &a.ErrorCode, &a.IsDefault, &a.FollowOnApprove, &a.BookmarkOnLike, &a.BookmarkVisibility, &a.FollowedArtists, &a.PendingFollows, &a.PendingBookmarks, &a.PrivateFollowedArtists); err != nil {
 			return nil, err
 		}
 		result = append(result, a)
@@ -156,7 +157,18 @@ func (s *Store) DeleteAccount(ctx context.Context, id string) error {
 // ConfigureAccount atomically updates the active default and follow-on-approve option.
 // A false makeDefault leaves the existing default unchanged.
 func (s *Store) ConfigureAccount(ctx context.Context, id string, makeDefault bool, followOnApprove *bool) error {
+	return s.ConfigureAccountOptions(ctx, id, domain.AccountOptionsPatch{
+		MakeDefault:     makeDefault,
+		FollowOnApprove: followOnApprove,
+	})
+}
+
+// ConfigureAccountOptions atomically updates explicit account behavior options.
+func (s *Store) ConfigureAccountOptions(ctx context.Context, id string, opts domain.AccountOptionsPatch) error {
 	if id == "" || strings.TrimSpace(id) != id {
+		return domain.ErrInvalid
+	}
+	if opts.BookmarkVisibility != nil && !domain.ValidFollowVisibility(*opts.BookmarkVisibility) {
 		return domain.ErrInvalid
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -172,7 +184,7 @@ func (s *Store) ConfigureAccount(ctx context.Context, id string, makeDefault boo
 		return domain.ErrNotFound
 	}
 	now := time.Now().UnixMilli()
-	if makeDefault {
+	if opts.MakeDefault {
 		if _, err = tx.ExecContext(ctx, `UPDATE accounts SET is_default=0,updated_at=? WHERE deleted=0 AND is_default=1`, now); err != nil {
 			return err
 		}
@@ -180,15 +192,31 @@ func (s *Store) ConfigureAccount(ctx context.Context, id string, makeDefault boo
 			return err
 		}
 	}
-	if followOnApprove != nil {
-		if _, err = tx.ExecContext(ctx, `UPDATE accounts SET follow_on_approve=?,updated_at=? WHERE id=? AND deleted=0`, *followOnApprove, now, id); err != nil {
+	if opts.FollowOnApprove != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE accounts SET follow_on_approve=?,updated_at=? WHERE id=? AND deleted=0`, *opts.FollowOnApprove, now, id); err != nil {
 			return err
 		}
-		if !*followOnApprove {
+		if !*opts.FollowOnApprove {
 			_, err = tx.ExecContext(ctx, `UPDATE jobs SET cancel_requested=1,state=CASE WHEN state='running' THEN state ELSE 'canceled' END,updated_at=? WHERE kind='follow_artist' AND json_extract(payload_json,'$.account_id')=? AND json_extract(payload_json,'$.origin')='approval' AND state IN ('pending','running','retry_wait','paused_auth')`, now, id)
 			if err != nil {
 				return err
 			}
+		}
+	}
+	if opts.BookmarkOnLike != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE accounts SET bookmark_on_like=?,updated_at=? WHERE id=? AND deleted=0`, *opts.BookmarkOnLike, now, id); err != nil {
+			return err
+		}
+		if !*opts.BookmarkOnLike {
+			_, err = tx.ExecContext(ctx, `UPDATE jobs SET cancel_requested=1,state=CASE WHEN state='running' THEN state ELSE 'canceled' END,updated_at=? WHERE kind='bookmark_artwork' AND json_extract(payload_json,'$.account_id')=? AND state IN ('pending','running','retry_wait','paused_auth')`, now, id)
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if opts.BookmarkVisibility != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE accounts SET bookmark_visibility=?,updated_at=? WHERE id=? AND deleted=0`, *opts.BookmarkVisibility, now, id); err != nil {
+			return err
 		}
 	}
 	return tx.Commit()

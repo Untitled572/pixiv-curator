@@ -35,7 +35,7 @@ func enqueue(ctx context.Context, tx *sql.Tx, kind, key string, payload json.Raw
 		return "", domain.ErrInvalid
 	}
 	switch kind {
-	case "sync_following", "sync_artist", "hydrate_artwork", "recommend_artists", "repair_media", "follow_artist":
+	case "sync_following", "sync_artist", "hydrate_artwork", "recommend_artists", "repair_media", "follow_artist", "bookmark_artwork":
 	default:
 		return "", domain.ErrInvalid
 	}
@@ -83,7 +83,7 @@ func (s *Store) claim(ctx context.Context, now time.Time, kindFilter string) (do
 	if err != nil {
 		return domain.Job{}, err
 	}
-	j, err := scanJob(tx.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM jobs WHERE state IN ('pending','retry_wait') AND available_at<=? AND cancel_requested=0`+kindFilter+` ORDER BY CASE WHEN kind='sync_following' THEN 0 WHEN kind='follow_artist' THEN 1 WHEN kind IN ('recommend_artists','recommendation_refill') THEN 2 WHEN kind='sync_artist' AND json_extract(payload_json,'$.phase') IN ('incremental','recent') THEN 3 WHEN kind='sync_artist' AND json_extract(payload_json,'$.phase')='history' THEN 5 ELSE 4 END,available_at,id LIMIT 1`, now.UnixMilli()))
+	j, err := scanJob(tx.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM jobs WHERE state IN ('pending','retry_wait') AND available_at<=? AND cancel_requested=0`+kindFilter+` ORDER BY CASE WHEN kind='sync_following' THEN 0 WHEN kind IN ('follow_artist','bookmark_artwork') THEN 1 WHEN kind IN ('recommend_artists','recommendation_refill') THEN 2 WHEN kind='sync_artist' AND json_extract(payload_json,'$.phase') IN ('incremental','recent') THEN 3 WHEN kind='sync_artist' AND json_extract(payload_json,'$.phase')='history' THEN 5 ELSE 4 END,available_at,id LIMIT 1`, now.UnixMilli()))
 	if err != nil {
 		if err == domain.ErrNotFound {
 			if commitErr := tx.Commit(); commitErr != nil {
@@ -262,7 +262,7 @@ func (s *Store) cleanupFinishedJobsBefore(ctx context.Context, cutoff time.Time)
 	_, err := s.db.ExecContext(ctx, `DELETE FROM jobs WHERE id IN (
 	 SELECT id FROM jobs
 	 WHERE state IN ('succeeded','failed','canceled')
-	  AND kind IN ('hydrate_artwork','sync_artist','repair_media','follow_artist')
+	  AND kind IN ('hydrate_artwork','sync_artist','repair_media','follow_artist','bookmark_artwork')
 	  AND updated_at<?
 	 LIMIT ?
 	)`, cutoff.UnixMilli(), finishedJobBatchSize)

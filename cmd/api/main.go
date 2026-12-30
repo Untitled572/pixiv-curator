@@ -120,6 +120,7 @@ func run(ctx context.Context, logger *slog.Logger, cfg config.Config) error {
 	}
 	handlers := ingestion.Handlers()
 	handlers["follow_artist"] = app.NewRemoteFollows(store, client).Handler
+	handlers["bookmark_artwork"] = app.NewRemoteBookmarks(store, client).Handler
 	collection := jobs.NewWorker(store.JobLane(false), handlers)
 	discovery := jobs.NewWorker(store.JobLane(true), map[string]jobs.Handler{
 		"recommend_artists":     recommender.Handler,

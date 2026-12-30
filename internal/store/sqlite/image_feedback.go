@@ -40,6 +40,39 @@ func (s *Store) SetImageFeedback(ctx context.Context, illustID int64, pageIndex 
 			return "", err
 		}
 	}
+	if value == "like" {
+		type bookmarkTarget struct {
+			id         string
+			visibility string
+		}
+		var targets []bookmarkTarget
+		rows, queryErr := tx.QueryContext(ctx, `SELECT id,bookmark_visibility FROM accounts WHERE deleted=0 AND bookmark_on_like=1 ORDER BY is_default DESC,created_at,id`)
+		if queryErr != nil {
+			return "", queryErr
+		}
+		for rows.Next() {
+			var t bookmarkTarget
+			if err = rows.Scan(&t.id, &t.visibility); err != nil {
+				rows.Close()
+				return "", err
+			}
+			targets = append(targets, t)
+		}
+		if err = rows.Err(); err != nil {
+			rows.Close()
+			return "", err
+		}
+		rows.Close()
+		for _, target := range targets {
+			if _, err = enqueueRemoteBookmark(ctx, tx, target.id, illustID, target.visibility); err != nil {
+				return "", err
+			}
+		}
+	} else {
+		if err = cancelPendingRemoteBookmarksForArtwork(ctx, tx, illustID); err != nil {
+			return "", err
+		}
+	}
 	if err = tx.Commit(); err != nil {
 		return "", err
 	}

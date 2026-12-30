@@ -13,8 +13,10 @@ import (
 func RegisterAccountOptions(mux *http.ServeMux, manager *accounts.Manager, auth *Auth) {
 	mux.Handle("PATCH /admin/api/accounts/{id}", auth.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var input struct {
-			IsDefault       *bool `json:"is_default"`
-			FollowOnApprove *bool `json:"follow_on_approve"`
+			IsDefault          *bool   `json:"is_default"`
+			FollowOnApprove    *bool   `json:"follow_on_approve"`
+			BookmarkOnLike     *bool   `json:"bookmark_on_like"`
+			BookmarkVisibility *string `json:"bookmark_visibility"`
 		}
 		if !decodeAccountOptions(w, r, &input) {
 			return
@@ -23,7 +25,16 @@ func RegisterAccountOptions(mux *http.ServeMux, manager *accounts.Manager, auth 
 			apiError(w, domain.ErrInvalid)
 			return
 		}
-		if err := manager.Configure(r.Context(), r.PathValue("id"), input.IsDefault != nil && *input.IsDefault, input.FollowOnApprove); err != nil {
+		if input.BookmarkVisibility != nil && !domain.ValidFollowVisibility(*input.BookmarkVisibility) {
+			apiError(w, domain.ErrInvalid)
+			return
+		}
+		if err := manager.ConfigureOptions(r.Context(), r.PathValue("id"), domain.AccountOptionsPatch{
+			MakeDefault:        input.IsDefault != nil && *input.IsDefault,
+			FollowOnApprove:    input.FollowOnApprove,
+			BookmarkOnLike:     input.BookmarkOnLike,
+			BookmarkVisibility: input.BookmarkVisibility,
+		}); err != nil {
 			apiError(w, err)
 			return
 		}

@@ -1536,6 +1536,37 @@
       finally { follow.disabled = false; }
     });
     options.append(node("p", "field-help", "只在你明确加入候选后排队。关闭会取消尚未执行的自动关注；已发出的操作和已有关注不撤销。"));
+    const bookmarkRow = node("div", "account-bookmark-row");
+    const bookmarkLabel = node("label", "check-option"), bookmark = node("input"); bookmark.type = "checkbox"; bookmark.checked = !!account.bookmark_on_like; bookmark.dataset.bookmarkOnLike = "true";
+    bookmarkLabel.append(bookmark, document.createTextNode("点赞图片时，同步收藏（红心）到此 Pixiv 账号"));
+    const bookmarkVisibility = node("select", "compact-select");
+    bookmarkVisibility.dataset.bookmarkVisibility = "true";
+    bookmarkVisibility.setAttribute("aria-label", "红心收藏可见性");
+    bookmarkVisibility.append(new Option("公开红心", "public"), new Option("私密红心", "private"));
+    bookmarkVisibility.value = account.bookmark_visibility === "private" ? "private" : "public";
+    bookmarkRow.append(bookmarkLabel, bookmarkVisibility);
+    options.append(bookmarkRow);
+    bookmark.addEventListener("change", async () => {
+      const enabled = bookmark.checked; bookmark.disabled = true; bookmarkVisibility.disabled = true;
+      try {
+        await api(`/admin/api/accounts/${encodeURIComponent(account.id)}`, { method: "PATCH", body: JSON.stringify({ bookmark_on_like: enabled, bookmark_visibility: bookmarkVisibility.value }) });
+        account.bookmark_on_like = enabled;
+        account.bookmark_visibility = bookmarkVisibility.value;
+        showMessage(enabled ? `已启用点赞同步 Pixiv 收藏（${bookmarkVisibility.value === "private" ? "私密红心" : "公开红心"}）。` : "已关闭后续点赞同步，Pixiv 已有红心保持不变。");
+      } catch (error) { bookmark.checked = !enabled; report(error, "保存点赞同步选项"); }
+      finally { bookmark.disabled = false; bookmarkVisibility.disabled = false; }
+    });
+    bookmarkVisibility.addEventListener("change", async () => {
+      const next = bookmarkVisibility.value, prev = account.bookmark_visibility === "private" ? "private" : "public";
+      bookmarkVisibility.disabled = true;
+      try {
+        await api(`/admin/api/accounts/${encodeURIComponent(account.id)}`, { method: "PATCH", body: JSON.stringify({ bookmark_visibility: next }) });
+        account.bookmark_visibility = next;
+        showMessage(`已更新点赞同步可见性为${next === "private" ? "私密红心" : "公开红心"}。`);
+      } catch (error) { bookmarkVisibility.value = prev; report(error, "保存红心可见性"); }
+      finally { bookmarkVisibility.disabled = false; }
+    });
+    options.append(node("p", "field-help", "仅正向同步：本地取消点赞或改为点踩不会取消 Pixiv 已有红心；关闭开关会取消尚未执行的同步任务。"));
     card.append(form, options); updateAccountCard(card, account); return card;
   }
   function updateCopyFollowingChoices(accounts) {
@@ -1578,7 +1609,10 @@
     card.querySelector("[data-account-connection]").textContent = `连接状态：${accountStatus(account.status)}`;
     card.querySelector("[data-account-sync]").textContent = `关注同步：${accountStatus(account.sync_state)}${account.last_synced_at ? ` · 最近同步 ${formatTime(account.last_synced_at)}` : " · 尚未同步"}`;
     const options = card.querySelector("[data-account-options]");
-    if (options) options.textContent = (account.is_default ? "默认账号 · " : "")  + "已关注 " + (account.followed_artists || 0) + " 位（非公开 " + (account.private_followed_artists || 0) + "） · 待执行关注 " + (account.pending_follows || 0) + " 位";
+    if (options) {
+      const pendingBookmarks = account.pending_bookmarks || 0;
+      options.textContent = (account.is_default ? "默认账号 · " : "") + "已关注 " + (account.followed_artists || 0) + " 位（非公开 " + (account.private_followed_artists || 0) + "） · 待执行关注 " + (account.pending_follows || 0) + " 位" + (pendingBookmarks > 0 ? " · 待同步红心 " + pendingBookmarks + " 项" : "");
+    }
     const makeDefault = card.querySelector("[data-make-default]"); if (makeDefault) { makeDefault.disabled = !!account.is_default; makeDefault.textContent = account.is_default ? "默认账号" : "设为默认账号"; }
     const error = card.querySelector("[data-account-error]");
     error.textContent = account.error_code ? `最近情况：${accountError(account.error_code)}` : "";

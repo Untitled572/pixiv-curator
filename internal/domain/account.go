@@ -13,9 +13,19 @@ type Account struct {
 	ErrorCode              string `json:"error_code"`
 	IsDefault              bool   `json:"is_default"`
 	FollowOnApprove        bool   `json:"follow_on_approve"`
+	BookmarkOnLike         bool   `json:"bookmark_on_like"`
+	BookmarkVisibility     string `json:"bookmark_visibility"`
 	FollowedArtists        int    `json:"followed_artists"`
 	PrivateFollowedArtists int    `json:"private_followed_artists"`
 	PendingFollows         int    `json:"pending_follows"`
+	PendingBookmarks       int    `json:"pending_bookmarks"`
+}
+
+type AccountOptionsPatch struct {
+	MakeDefault        bool
+	FollowOnApprove    *bool
+	BookmarkOnLike     *bool
+	BookmarkVisibility *string
 }
 type accountContextKey struct{}
 
