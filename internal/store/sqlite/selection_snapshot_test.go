@@ -171,3 +171,71 @@ func TestLargeSnapshotReusesRecentSnapshotAndFiltersBlockedArtist(t *testing.T) 
 		t.Fatalf("works=%d want 100", len(works))
 	}
 }
+
+func TestSnapshotSquareOrientationMatchesSQL(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	seedEligibleArtist(t, s, 8801, "approved")
+	artworks := []struct {
+		id     int64
+		width  int
+		height int
+	}{
+		{88001, 1000, 1000}, // exact square
+		{88002, 1100, 1000}, // boundary square (w*10 == h*11)
+		{88003, 1000, 1100}, // boundary square (h*10 == w*11)
+		{88004, 1101, 1000}, // landscape
+		{88005, 1000, 1101}, // portrait
+		{88006, 0, 0},       // unknown dimensions
+	}
+	for _, a := range artworks {
+		if err := s.UpsertArtwork(ctx, domain.Artwork{
+			ID: a.id, ArtistID: 8801, Kind: "illust", Rating: "safe", AIStatus: "non_ai",
+			PageCount: 1, MetadataState: "complete",
+			Pages: []domain.Page{{Index: 0, OriginalURL: "https://i.pximg.net/img-original/a.jpg", Width: a.width, Height: a.height}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.rebuildSelectionSnapshot(ctx)
+
+	tx, err := s.adminReadDB.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	for _, orientation := range []string{"square", "landscape", "portrait", "any"} {
+		rules := domain.DefaultRules()
+		rules.Orientation = orientation
+		where, args, err := selectionWhere(rules, 0, "", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		works, ok, err := s.snapshotEligibleWorks(ctx, tx, rules, where, args, 0, "", nil)
+		if err != nil || !ok {
+			t.Fatalf("orientation=%s expected snapshot hit: ok=%v err=%v", orientation, ok, err)
+		}
+		got := map[int64]bool{}
+		for id := range works {
+			got[id] = true
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT a.id FROM artists ar JOIN artworks a ON a.artist_id=ar.id JOIN image_pages p ON p.illust_id=a.id WHERE `+where, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := map[int64]bool{}
+		for rows.Next() {
+			var id int64
+			if err = rows.Scan(&id); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			want[id] = true
+		}
+		rows.Close()
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("orientation=%s snapshot=%v SQL=%v", orientation, got, want)
+		}
+	}
+}

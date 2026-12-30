@@ -23,6 +23,7 @@ const (
 	snapOrientAny       uint8 = 1 << 0
 	snapOrientLandscape uint8 = 1 << 1
 	snapOrientPortrait  uint8 = 1 << 2
+	snapOrientSquare    uint8 = 1 << 3
 )
 
 type snapshotPageKey struct {
@@ -121,6 +122,8 @@ func orientationBit(orientation string) uint8 {
 		return snapOrientLandscape
 	case "portrait":
 		return snapOrientPortrait
+	case "square":
+		return snapOrientSquare
 	default:
 		return snapOrientAny
 	}
@@ -302,6 +305,8 @@ func (s *Store) rebuildSelectionSnapshotWith(ctx context.Context, reader *sql.DB
 				orient = snapOrientLandscape
 			} else if int64(height)*10 > int64(width)*11 {
 				orient = snapOrientPortrait
+			} else {
+				orient = snapOrientSquare
 			}
 		}
 		next.pages = append(next.pages, snapshotPage{index: uint16(page), orient: orient})
@@ -328,7 +333,7 @@ func (s *Store) rebuildSelectionSnapshotWith(ctx context.Context, reader *sql.DB
 func (s *Store) loadUsableSnapshot(ctx context.Context, tx *sql.Tx, rules domain.SelectionRules, artistID int64, accountID string) (*selectionSnapshot, bool, bool, error) {
 	snap := s.selectionSnapshot.Load()
 	orientation := normalizedOrientation(rules.Orientation)
-	if snap == nil || rules.OrientationFallback != "" || (orientation != "any" && orientation != "landscape" && orientation != "portrait") {
+	if snap == nil || rules.OrientationFallback != "" || (orientation != "any" && orientation != "landscape" && orientation != "portrait" && orientation != "square") {
 		return nil, false, false, nil
 	}
 	if artistID != 0 || accountID != "" || rules.MinWidth != 0 || rules.MinHeight != 0 || len(rules.IncludeTags) != 0 || len(rules.ExcludeTags) != 0 {
@@ -341,7 +346,7 @@ func (s *Store) loadUsableSnapshot(ctx context.Context, tx *sql.Tx, rules domain
 	stale := revision != snap.revision
 	if stale {
 		s.RequestSelectionSnapshotRefresh()
-		if len(snap.works) < 100 || time.Since(snap.builtAt) >= 10*time.Minute {
+		if len(snap.works) < 100 || time.Since(snap.builtAt) >= 6*time.Hour {
 			return nil, false, false, nil
 		}
 	}
