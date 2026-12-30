@@ -280,3 +280,48 @@ func TestManagementPreviewCacheRequiresAuthAndOnlyCachesThumbnail(t *testing.T) 
 		t.Fatal("blocked thumbnail or original preview reached upstream")
 	}
 }
+
+func TestManagementPreviewLargeSize(t *testing.T) {
+	const (
+		mediumURL   = "https://i.pximg.net/c/540x540_70/img-master/img/2026/01/01/00/00/00/992_p0_master1200.jpg"
+		largeURL    = "https://i.pximg.net/c/600x1200_90/img-master/img/2026/01/01/00/00/00/992_p0_master1200.jpg"
+		originalURL = "https://i.pximg.net/img-original/img/2026/01/01/00/00/00/992_p0.png"
+	)
+	if got := domain.LargePreviewURL(mediumURL, originalURL); got != largeURL {
+		t.Fatalf("LargePreviewURL(medium) = %q, want %q", got, largeURL)
+	}
+	if got := domain.LargePreviewURL("https://i.pximg.net/img-master/legacy.jpg", originalURL); got != originalURL {
+		t.Fatalf("LargePreviewURL(fallback) = %q, want %q", got, originalURL)
+	}
+
+	var upstream []string
+	cacheDir := t.TempDir()
+	store, mux := previewFixture(t, imageRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		upstream = append(upstream, r.URL.String())
+		h := make(http.Header)
+		h.Set("Content-Type", "image/jpeg")
+		return &http.Response{StatusCode: http.StatusOK, Header: h, Body: io.NopCloser(strings.NewReader("large-jpeg")), ContentLength: 10}, nil
+	}), cacheDir)
+	if err := store.UpsertArtwork(context.Background(), domain.Artwork{
+		ID: 992, ArtistID: 99, PageCount: 1, MetadataState: "complete",
+		Pages: []domain.Page{{Index: 0, PreviewURL: mediumURL, OriginalURL: originalURL}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec := previewRequest(mux, "GET", "/admin/api/previews/992/0?size=large", true)
+	if rec.Code != http.StatusOK || rec.Body.String() != "large-jpeg" {
+		t.Fatalf("size=large status=%d body=%q", rec.Code, rec.Body.String())
+	}
+	if len(upstream) != 1 || upstream[0] != largeURL {
+		t.Fatalf("upstream=%v, want [%s]", upstream, largeURL)
+	}
+	files, err := filepath.Glob(filepath.Join(cacheDir, "*.cache"))
+	if err != nil || len(files) != 0 {
+		t.Fatalf("large preview must not be cached on disk: files=%v err=%v", files, err)
+	}
+	jsonRec := previewRequest(mux, "GET", "/admin/api/previews/992/0?format=json&size=large", true)
+	if jsonRec.Code != http.StatusOK || !strings.Contains(jsonRec.Body.String(), largeURL) {
+		t.Fatalf("size=large json status=%d body=%s", jsonRec.Code, jsonRec.Body.String())
+	}
+}

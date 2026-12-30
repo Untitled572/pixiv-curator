@@ -43,7 +43,7 @@
     const shell = element("section", "pixiv-viewer-shell");
     const header = element("header", "pixiv-viewer-header");
     const heading = element("div", "pixiv-viewer-heading");
-    heading.append(element("p", "pixiv-viewer-eyebrow", "作品原图"));
+    heading.append(element("p", "pixiv-viewer-eyebrow", "作品大图"));
     titleNode = element("h2", "pixiv-viewer-title");
     titleNode.id = "pixiv-viewer-title";
     artistNode = element("p", "pixiv-viewer-artist");
@@ -72,7 +72,7 @@
     const frame = element("div", "pixiv-viewer-frame");
     image = document.createElement("img");
     image.className = "pixiv-viewer-image";
-    image.alt = "Pixiv 作品原图";
+    image.alt = "Pixiv 作品大图";
     image.decoding = "async";
     image.fetchPriority = "high";
     image.hidden = true;
@@ -99,14 +99,14 @@
     pixivLink = element("a", "pixiv-viewer-link", "在 Pixiv 打开作品");
     pixivLink.target = "_blank";
     pixivLink.rel = "noopener noreferrer";
-    imageLink = element("a", "pixiv-viewer-link", "打开固定图片链接");
+    imageLink = element("a", "pixiv-viewer-link", "查看原图");
     imageLink.target = "_blank";
     imageLink.rel = "noopener noreferrer";
     imageInput = document.createElement("input");
     imageInput.className = "pixiv-viewer-url";
     imageInput.type = "text";
     imageInput.readOnly = true;
-    imageInput.setAttribute("aria-label", "固定图片链接");
+    imageInput.setAttribute("aria-label", "原图固定链接");
     links.append(pixivLink, imageLink, imageInput);
     footer.append(pager, links);
 
@@ -169,7 +169,15 @@
     } finally { if (state === current) renderCollection(); }
   }
 
-  function previewURL() {
+  function thumbnailURL() {
+    return `/admin/api/previews/${state.id}/${state.pageIndex}`;
+  }
+
+  function largeURL() {
+    return `/admin/api/previews/${state.id}/${state.pageIndex}?size=large`;
+  }
+
+  function originalURL() {
     return `/admin/api/previews/${state.id}/${state.pageIndex}?size=original`;
   }
 
@@ -186,31 +194,63 @@
     if (!state || !dialog?.open) return;
     stopImage();
     const generation = imageGeneration;
-    const url = previewURL();
-    image.alt = `${state.title || `作品 ${state.id}`} 原图`;
+    const thumb = thumbnailURL();
+    const large = largeURL();
+    const original = originalURL();
+    image.alt = `${state.title || `作品 ${state.id}`} 大图`;
     image.hidden = true;
     dimensions.textContent = "";
     status.hidden = false;
-    status.textContent = "正在读取原图…";
+    status.textContent = "正在读取高清大图…";
     const retryButton = dialog.querySelector(".pixiv-viewer-retry");
     retryButton.hidden = true;
+
+    let largeLoaded = false;
+    let showingThumb = false;
     image.onload = () => {
-      if (generation !== imageGeneration || !state || !dialog.open) return;
+      if (generation !== imageGeneration || !state || !dialog.open || largeLoaded) return;
+      showingThumb = true;
       image.hidden = false;
-      dimensions.textContent = `${image.naturalWidth} × ${image.naturalHeight}`;
-      status.hidden = true;
+      status.hidden = false;
+      status.textContent = "已先显示压缩预览，正在加载高清大图…";
     };
     image.onerror = () => {
+      if (generation !== imageGeneration || !state || !dialog.open || largeLoaded) return;
+      showingThumb = false;
+    };
+    image.src = thumb;
+
+    const loader = new Image();
+    loader.decoding = "async";
+    loader.fetchPriority = "high";
+    loader.onload = () => {
       if (generation !== imageGeneration || !state || !dialog.open) return;
-      image.hidden = true;
-      dimensions.textContent = "";
-      status.hidden = false;
-      status.textContent = "原图读取失败；当前作品与图片链接仍保留。";
+      largeLoaded = true;
+      image.onload = null;
+      image.onerror = null;
+      image.src = large;
+      image.hidden = false;
+      dimensions.textContent = `${loader.naturalWidth} × ${loader.naturalHeight}`;
+      status.hidden = true;
+      retryButton.hidden = true;
+    };
+    loader.onerror = () => {
+      if (generation !== imageGeneration || !state || !dialog.open) return;
+      if (showingThumb) {
+        status.hidden = false;
+        status.textContent = "高清大图读取失败，当前显示压缩预览。";
+      } else {
+        image.hidden = true;
+        dimensions.textContent = "";
+        status.hidden = false;
+        status.textContent = "大图读取失败；当前作品与图片链接仍保留。";
+      }
       retryButton.hidden = false;
     };
-    image.src = url;
-    imageInput.value = `${location.origin}${url}`;
-    imageLink.href = url;
+    loader.src = large;
+
+    imageInput.value = `${location.origin}${original}`;
+    imageLink.href = original;
   }
 
   function render() {

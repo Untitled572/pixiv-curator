@@ -14,7 +14,7 @@ import (
 )
 
 func RegisterImages(mux *http.ServeMux, s *app.Images, p *media.Proxy, auth *Auth) {
-	forward := func(w http.ResponseWriter, r *http.Request, page domain.SelectedPage, preview, original bool, generation uint64) {
+	forward := func(w http.ResponseWriter, r *http.Request, page domain.SelectedPage, preview bool, size string, generation uint64) {
 		if p == nil {
 			writeAPIError(w, http.StatusServiceUnavailable, "NOT_READY")
 			return
@@ -24,11 +24,15 @@ func RegisterImages(mux *http.ServeMux, s *app.Images, p *media.Proxy, auth *Aut
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 		var err error
 		var width, height int
-		if preview && !original && page.PreviewIsThumbnail {
+		original := preview && size == "original"
+		large := preview && size == "large"
+		if preview && !original && !large && page.PreviewIsThumbnail {
 			err = p.ForwardPreviewAtGeneration(w, r, page.PreviewURL, generation)
 		} else {
 			target := page.OriginalURL
-			if preview && !original {
+			if large {
+				target = domain.LargePreviewURL(page.PreviewURL, page.OriginalURL)
+			} else if preview && !original {
 				target = page.PreviewURL
 			}
 			var observe func(int, int)
@@ -80,7 +84,7 @@ func RegisterImages(mux *http.ServeMux, s *app.Images, p *media.Proxy, auth *Aut
 		}
 		switch r.URL.Query().Get("format") {
 		case "image":
-			forward(w, r, out.SelectedPage, false, false, 0)
+			forward(w, r, out.SelectedPage, false, "", 0)
 		case "redirect":
 			http.Redirect(w, r, out.URL, http.StatusFound)
 		default:
@@ -118,7 +122,7 @@ func RegisterImages(mux *http.ServeMux, s *app.Images, p *media.Proxy, auth *Aut
 			}
 			delivery := query.Get("delivery")
 			size := query.Get("size")
-			if preview && size != "" && size != "thumbnail" && size != "original" {
+			if preview && size != "" && size != "thumbnail" && size != "large" && size != "original" {
 				apiError(w, domain.ErrInvalid)
 				return
 			}
@@ -141,6 +145,7 @@ func RegisterImages(mux *http.ServeMux, s *app.Images, p *media.Proxy, auth *Aut
 				return
 			}
 			original := preview && size == "original"
+			large := preview && size == "large"
 			var generation uint64
 			if p != nil {
 				generation = p.PreviewCacheGeneration()
@@ -159,13 +164,16 @@ func RegisterImages(mux *http.ServeMux, s *app.Images, p *media.Proxy, auth *Aut
 				if !preview {
 					page.SelectionID = query.Get("selection_id")
 				}
-				forward(w, r, page, preview, original, generation)
+				forward(w, r, page, preview, size, generation)
 				return
 			}
 			if preview {
 				previewURL := page.PreviewURL
 				if original {
 					previewURL = page.OriginalURL
+				} else if large {
+					previewURL = domain.LargePreviewURL(page.PreviewURL, page.OriginalURL)
+					page.OriginalURL = ""
 				} else {
 					page.OriginalURL = ""
 				}
