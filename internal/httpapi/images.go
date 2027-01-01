@@ -25,7 +25,7 @@ func RegisterImages(mux *http.ServeMux, s *app.Images, p *media.Proxy, auth *Aut
 		var err error
 		var width, height int
 		original := preview && size == "original"
-		large := preview && size == "large"
+		large := size == "large"
 		if preview && !original && !large && page.PreviewIsThumbnail {
 			err = p.ForwardPreviewAtGeneration(w, r, page.PreviewURL, generation)
 		} else {
@@ -302,6 +302,10 @@ func selectionQuery(r *http.Request) (domain.SelectionRequest, error) {
 				return out, domain.ErrInvalid
 			}
 			if _, err := hex.DecodeString(v[0]); err != nil {
+				return out, domain.ErrInvalid
+			}
+		case "size":
+			if r.PathValue("id") == "" || len(v) != 1 || (v[0] != "original" && v[0] != "large") {
 				return out, domain.ErrInvalid
 			}
 		case "delivery", "format", "collection", "orientation", "orientation_fallback", "r18", "ai_type", "exclude_manga", "min_width", "min_height", "user_id", "strategy", "account_id":

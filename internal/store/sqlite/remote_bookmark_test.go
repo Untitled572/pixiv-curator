@@ -31,44 +31,27 @@ func TestRemoteBookmarkQueueAndRevalidation(t *testing.T) {
 		t.Fatalf("UpsertArtwork() error = %v", err)
 	}
 
-	// Default is OFF: liking must not enqueue remote bookmarks.
-	accounts, err := s.Accounts(ctx)
-	if err != nil || len(accounts) != 1 || accounts[0].BookmarkOnLike || accounts[0].BookmarkVisibility != "public" {
-		t.Fatalf("unexpected default account bookmark options: %+v err=%v", accounts, err)
-	}
+	// Ordinary local like must NOT auto-enqueue remote bookmarks.
 	if _, err := s.SetImageFeedback(ctx, 9001, 0, "like"); err != nil {
 		t.Fatalf("SetImageFeedback(like) error = %v", err)
 	}
 	var count int
 	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE kind='bookmark_artwork'`).Scan(&count); err != nil || count != 0 {
-		t.Fatalf("bookmark jobs while disabled = %d err=%v", count, err)
+		t.Fatalf("ordinary like must not enqueue bookmark jobs, got %d err=%v", count, err)
 	}
 
-	// Enable bookmark_on_like with private visibility.
-	on := true
-	priv := "private"
-	if err := s.ConfigureAccountOptions(ctx, "acc1", domain.AccountOptionsPatch{BookmarkOnLike: &on, BookmarkVisibility: &priv}); err != nil {
-		t.Fatalf("ConfigureAccountOptions() error = %v", err)
+	// Explicit heart with no account opted-in falls back to default account (public).
+	queued, err := s.QueueArtworkBookmark(ctx, 9001)
+	if err != nil || queued != 1 {
+		t.Fatalf("QueueArtworkBookmark(fallback) = %d, %v; want 1, nil", queued, err)
 	}
-	if _, err := s.SetImageFeedback(ctx, 9001, 0, "like"); err != nil {
-		t.Fatalf("SetImageFeedback(like p0) error = %v", err)
-	}
-	if _, err := s.SetImageFeedback(ctx, 9001, 1, "like"); err != nil {
-		t.Fatalf("SetImageFeedback(like p1) error = %v", err)
-	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE kind='bookmark_artwork' AND state='pending'`).Scan(&count); err != nil || count != 1 {
-		t.Fatalf("expected 1 deduped bookmark job, got %d err=%v", count, err)
+	// Calling again is idempotent.
+	queued2, err := s.QueueArtworkBookmark(ctx, 9001)
+	if err != nil || queued2 != 0 {
+		t.Fatalf("QueueArtworkBookmark(dedupe) = %d, %v; want 0, nil", queued2, err)
 	}
 
-	// Unliking page 0 while page 1 is still liked keeps the pending job.
-	if _, err := s.SetImageFeedback(ctx, 9001, 0, "neutral"); err != nil {
-		t.Fatalf("SetImageFeedback(neutral p0) error = %v", err)
-	}
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM jobs WHERE kind='bookmark_artwork' AND state='pending'`).Scan(&count); err != nil || count != 1 {
-		t.Fatalf("expected pending bookmark job to remain while p1 liked, got %d err=%v", count, err)
-	}
-
-	// Claim the bookmark job (drain sync_following first if queued).
+	// Claim and verify default public payload.
 	var job domain.Job
 	for i := 0; i < 5; i++ {
 		j, err := s.Claim(ctx, time.Now())
@@ -91,21 +74,32 @@ func TestRemoteBookmarkQueueAndRevalidation(t *testing.T) {
 		IllustID  int64  `json:"illust_id"`
 		Restrict  string `json:"restrict"`
 	}
-	if err := json.Unmarshal(job.Payload, &payload); err != nil || payload.AccountID != "acc1" || payload.IllustID != 9001 || payload.Restrict != "private" {
-		t.Fatalf("unexpected payload %s err=%v", string(job.Payload), err)
+	if err := json.Unmarshal(job.Payload, &payload); err != nil || payload.AccountID != "acc1" || payload.IllustID != 9001 || payload.Restrict != "public" {
+		t.Fatalf("unexpected fallback payload %s err=%v", string(job.Payload), err)
 	}
-
-	needed, err := s.NeedsRemoteBookmark(ctx, job, "acc1", 9001, "private")
+	needed, err := s.NeedsRemoteBookmark(ctx, job, "acc1", 9001, "public")
 	if err != nil || !needed {
 		t.Fatalf("NeedsRemoteBookmark() = %v, %v; want true, nil", needed, err)
 	}
-
-	// Turning off bookmark_on_like cancels pending/running bookmark jobs.
-	off := false
-	if err := s.ConfigureAccountOptions(ctx, "acc1", domain.AccountOptionsPatch{BookmarkOnLike: &off}); err != nil {
-		t.Fatalf("disable bookmark_on_like error = %v", err)
+	if err := s.Finish(ctx, job, "succeeded", "", time.Now()); err != nil {
+		t.Fatalf("Finish(bookmark) error = %v", err)
 	}
-	if _, err := s.NeedsRemoteBookmark(ctx, job, "acc1", 9001, "private"); err != domain.ErrLease {
-		t.Fatalf("expected ErrLease after disabling bookmark_on_like, got %v", err)
+
+	// Opt-in account with private visibility overrides default fallback.
+	on := true
+	priv := "private"
+	if err := s.ConfigureAccountOptions(ctx, "acc1", domain.AccountOptionsPatch{BookmarkOnLike: &on, BookmarkVisibility: &priv}); err != nil {
+		t.Fatalf("ConfigureAccountOptions() error = %v", err)
+	}
+	queued, err = s.QueueArtworkBookmark(ctx, 9001)
+	if err != nil || queued != 1 {
+		t.Fatalf("QueueArtworkBookmark(private) = %d, %v; want 1, nil", queued, err)
+	}
+	var raw string
+	if err := s.db.QueryRowContext(ctx, `SELECT payload_json FROM jobs WHERE kind='bookmark_artwork' AND state='pending'`).Scan(&raw); err != nil {
+		t.Fatalf("query pending bookmark payload error = %v", err)
+	}
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil || payload.Restrict != "private" {
+		t.Fatalf("expected private visibility, got %s", raw)
 	}
 }

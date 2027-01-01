@@ -131,10 +131,34 @@ func (s *Store) Select(ctx context.Context, req domain.SelectionRequest) (domain
 		return domain.SelectedPage{}, domain.ErrNoMatch
 	}
 
-	if err = tx.QueryRowContext(ctx, `SELECT name FROM artists WHERE id=?`, selected.page.ArtistID).Scan(&selected.page.ArtistName); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT ar.name,a.title,a.page_count FROM artists ar JOIN artworks a ON a.artist_id=ar.id WHERE ar.id=? AND a.id=?`, selected.page.ArtistID, selected.page.IllustID).Scan(&selected.page.ArtistName, &selected.page.Title, &selected.page.PageCount); err != nil {
 		return domain.SelectedPage{}, err
 	}
 	selected.page.ArtistName = strings.TrimSpace(selected.page.ArtistName)
+	selected.page.Title = strings.TrimSpace(selected.page.Title)
+	if selected.page.PageCount > 1 {
+		pageRows, pageErr := tx.QueryContext(ctx, `SELECT page_index FROM image_pages WHERE illust_id=? AND media_state='indexed' ORDER BY page_index`, selected.page.IllustID)
+		if pageErr != nil {
+			return domain.SelectedPage{}, pageErr
+		}
+		indices := make([]int, 0, selected.page.PageCount)
+		for pageRows.Next() {
+			var idx int
+			if err = pageRows.Scan(&idx); err != nil {
+				pageRows.Close()
+				return domain.SelectedPage{}, err
+			}
+			indices = append(indices, idx)
+		}
+		if err = pageRows.Err(); err != nil {
+			pageRows.Close()
+			return domain.SelectedPage{}, err
+		}
+		pageRows.Close()
+		selected.page.PageIndices = indices
+	} else {
+		selected.page.PageIndices = []int{selected.page.PageIndex}
+	}
 
 	now := time.Now().UnixMilli()
 	selected.page.SelectionID = selectionID

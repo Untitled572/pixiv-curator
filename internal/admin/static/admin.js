@@ -1538,7 +1538,7 @@
     options.append(node("p", "field-help", "只在你明确加入候选后排队。关闭会取消尚未执行的自动关注；已发出的操作和已有关注不撤销。"));
     const bookmarkRow = node("div", "account-bookmark-row");
     const bookmarkLabel = node("label", "check-option"), bookmark = node("input"); bookmark.type = "checkbox"; bookmark.checked = !!account.bookmark_on_like; bookmark.dataset.bookmarkOnLike = "true";
-    bookmarkLabel.append(bookmark, document.createTextNode("点赞图片时，同步收藏（红心）到此 Pixiv 账号"));
+    bookmarkLabel.append(bookmark, document.createTextNode("点击红心按钮时，同步收藏到此 Pixiv 账号"));
     const bookmarkVisibility = node("select", "compact-select");
     bookmarkVisibility.dataset.bookmarkVisibility = "true";
     bookmarkVisibility.setAttribute("aria-label", "红心收藏可见性");
@@ -1552,7 +1552,7 @@
         await api(`/admin/api/accounts/${encodeURIComponent(account.id)}`, { method: "PATCH", body: JSON.stringify({ bookmark_on_like: enabled, bookmark_visibility: bookmarkVisibility.value }) });
         account.bookmark_on_like = enabled;
         account.bookmark_visibility = bookmarkVisibility.value;
-        showMessage(enabled ? `已启用点赞同步 Pixiv 收藏（${bookmarkVisibility.value === "private" ? "私密红心" : "公开红心"}）。` : "已关闭后续点赞同步，Pixiv 已有红心保持不变。");
+        showMessage(enabled ? `已将该账号设为红心收藏目标（${bookmarkVisibility.value === "private" ? "私密红心" : "公开红心"}）。` : "已取消该账号的红心收藏目标，Pixiv 已有红心保持不变。");
       } catch (error) { bookmark.checked = !enabled; report(error, "保存点赞同步选项"); }
       finally { bookmark.disabled = false; bookmarkVisibility.disabled = false; }
     });
@@ -1566,7 +1566,7 @@
       } catch (error) { bookmarkVisibility.value = prev; report(error, "保存红心可见性"); }
       finally { bookmarkVisibility.disabled = false; }
     });
-    options.append(node("p", "field-help", "仅正向同步：本地取消点赞或改为点踩不会取消 Pixiv 已有红心；关闭开关会取消尚未执行的同步任务。"));
+    options.append(node("p", "field-help", "点赞仅影响本地选图权重；未勾选任何账号时，点击红心将默认公开收藏到默认账号。"));
     card.append(form, options); updateAccountCard(card, account); return card;
   }
   function updateCopyFollowingChoices(accounts) {

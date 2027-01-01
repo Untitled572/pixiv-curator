@@ -36,7 +36,10 @@ type SelectedPage struct {
 	IllustID           int64  `json:"illust_id,string"`
 	ArtistID           int64  `json:"artist_id,string"`
 	ArtistName         string `json:"artist_name,omitempty"`
+	Title              string `json:"title,omitempty"`
 	PageIndex          int    `json:"page_index"`
+	PageCount          int    `json:"page_count,omitempty"`
+	PageIndices        []int  `json:"page_indices,omitempty"`
 	Width              int    `json:"width"`
 	Height             int    `json:"height"`
 	OriginalURL        string `json:"-"`
